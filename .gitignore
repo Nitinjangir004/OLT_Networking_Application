@@ -1,0 +1,25 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# CLI debug HTML dumps (may contain real customer creds)
+debug_*.html
+
+# CSV guard (none should be generated)
+*.csv
+
+# Mobile / Node
+mobile/node_modules/
+mobile/.expo/
+mobile/dist/
+node_modules/
+.expo/
