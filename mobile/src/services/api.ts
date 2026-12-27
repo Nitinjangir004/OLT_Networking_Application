@@ -1,9 +1,12 @@
 import axios, { AxiosError } from "axios";
 import type {
   LoginResponse,
+  NotesListResponse,
   OltsStatusResponse,
   OnuDetails,
   OnuMatch,
+  OnuNote,
+  PortOnusResponse,
   RebootResponse,
   SearchResponse,
 } from "../types";
@@ -28,7 +31,7 @@ export function setCachedBaseUrl(url: string): void {
 }
 
 const api = axios.create({
-  timeout: 45000, // Accommodates 16-port scan + 10s failover per OLT
+  timeout: 60000, // Allows full port browse / 16-port scan + RX lookups + failover
   headers: {
     "Content-Type": "application/json",
     "ngrok-skip-browser-warning": "true",
@@ -76,7 +79,7 @@ export function extractApiError(error: unknown, fallback = "Request failed"): st
       return "Too many login attempts. Please wait a moment and try again.";
     }
     if (status === 503) {
-      return "OLT device(s) are currently unreachable. Tap Retry/Reconnect.";
+      return "OLT device(s) are currently unreachable. Tap Reconnect.";
     }
     if (status === 502) {
       return "Upstream OLT returned an unexpected error. Try again or reconnect.";
@@ -85,7 +88,7 @@ export function extractApiError(error: unknown, fallback = "Request failed"): st
       return "Request timed out. The server or OLT took too long to respond.";
     }
     if (!error.response) {
-      return "Cannot reach the API server. Check Server URL and LAN Wi-Fi.";
+      return "Cannot reach the API server. Check Server URL and internet/Wi-Fi.";
     }
     return error.message || fallback;
   }
@@ -125,9 +128,26 @@ export async function reconnectOlts(): Promise<OltsStatusResponse> {
   return data;
 }
 
-export async function searchOnus(query: string): Promise<SearchResponse> {
+export async function getPortOnus(
+  oltShort: string,
+  ponid: number,
+  includeRx = true
+): Promise<PortOnusResponse> {
+  const { data } = await api.get<PortOnusResponse>(
+    `/api/olts/${encodeURIComponent(oltShort)}/ports/${ponid}/onus`,
+    { params: { include_rx: includeRx } }
+  );
+  return data;
+}
+
+export async function searchOnus(
+  query: string,
+  olt: "all" | string = "all",
+  includeRx = true
+): Promise<SearchResponse> {
+  const normalized = query.trim().toLowerCase();
   const { data } = await api.get<SearchResponse>("/api/onus/search", {
-    params: { q: query.trim() },
+    params: { q: normalized, olt, include_rx: includeRx },
   });
   return data;
 }
@@ -153,4 +173,40 @@ export async function rebootOnu(oltShort: string, rebootHref: string): Promise<R
     confirm: true,
   });
   return data;
+}
+
+// ---------------------------------------------------------------------------
+// Notes / Remarks CRUD
+// ---------------------------------------------------------------------------
+export async function listNotes(params?: {
+  olt_short?: string;
+  onu_name?: string;
+  q?: string;
+}): Promise<NotesListResponse> {
+  const query: Record<string, string> = {};
+  if (params?.olt_short && params.olt_short !== "all") query.olt_short = params.olt_short;
+  if (params?.onu_name) query.onu_name = params.onu_name;
+  if (params?.q) query.q = params.q.trim().toLowerCase();
+  const { data } = await api.get<NotesListResponse>("/api/notes", { params: query });
+  return data;
+}
+
+export async function createNote(payload: {
+  olt_short: string;
+  onu_name: string;
+  onu_id?: string;
+  pon_port?: string;
+  note: string;
+}): Promise<OnuNote> {
+  const { data } = await api.post<OnuNote>("/api/notes", payload);
+  return data;
+}
+
+export async function updateNote(noteId: number, note: string): Promise<OnuNote> {
+  const { data } = await api.put<OnuNote>(`/api/notes/${noteId}`, { note });
+  return data;
+}
+
+export async function deleteNote(noteId: number): Promise<void> {
+  await api.delete(`/api/notes/${noteId}`);
 }

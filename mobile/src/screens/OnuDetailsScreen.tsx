@@ -11,13 +11,13 @@ import {
 import * as Haptics from "expo-haptics";
 import Toast from "react-native-toast-message";
 import { Ionicons } from "@expo/vector-icons";
+import { NotesModal } from "../components/NotesModal";
 import { OpticalCard } from "../components/OpticalCard";
 import { RebootModal } from "../components/RebootModal";
 import { WanBindCard } from "../components/WanBindCard";
 import { WanCard } from "../components/WanCard";
 import { WifiCard } from "../components/WifiCard";
 import { extractApiError, getOnuDetails, rebootOnu } from "../services/api";
-import { sendLocalNotification } from "../services/notifications";
 import type { AppTheme } from "../theme";
 import type { OnuDetails, OnuMatch } from "../types";
 
@@ -34,6 +34,7 @@ export function OnuDetailsScreen({ match, theme, onBack }: Props) {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [rebootModalVisible, setRebootModalVisible] = useState(false);
   const [rebooting, setRebooting] = useState(false);
+  const [notesVisible, setNotesVisible] = useState(false);
 
   const loadDetails = useCallback(
     async (isRefresh = false) => {
@@ -74,10 +75,6 @@ export function OnuDetailsScreen({ match, theme, onBack }: Props) {
         text1: "Reboot command sent",
         text2: resp.alert_text || resp.message,
       });
-      await sendLocalNotification(
-        "ONU Reboot Sent",
-        `Reboot command sent to ${details.display_name} [${details.onu_id}].`
-      );
     } catch (err) {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => undefined);
       Toast.show({ type: "error", text1: "Reboot failed", text2: extractApiError(err) });
@@ -89,6 +86,7 @@ export function OnuDetailsScreen({ match, theme, onBack }: Props) {
   const displayName = details?.display_name || match.display_name;
   const statusVal = details?.status || match.status;
   const isOnline = statusVal.toLowerCase() === "online";
+  const noteCount = details?.note_count ?? match.note_count ?? 0;
 
   return (
     <View style={[styles.container, { backgroundColor: theme.bg }]}>
@@ -102,6 +100,31 @@ export function OnuDetailsScreen({ match, theme, onBack }: Props) {
         <Text style={[styles.topTitle, { color: theme.text }]} numberOfLines={1}>
           {displayName}
         </Text>
+        <TouchableOpacity
+          onPress={() => setNotesVisible(true)}
+          style={[
+            styles.noteHeaderBtn,
+            {
+              backgroundColor: noteCount > 0 ? theme.warningBg : theme.surface,
+              borderColor: noteCount > 0 ? theme.warning : theme.border,
+            },
+          ]}
+        >
+          <Ionicons
+            name={noteCount > 0 ? "document-text" : "document-text-outline"}
+            size={16}
+            color={noteCount > 0 ? theme.warning : theme.primary}
+          />
+          <Text
+            style={{
+              fontSize: 12,
+              fontWeight: "700",
+              color: noteCount > 0 ? theme.warning : theme.primary,
+            }}
+          >
+            {noteCount > 0 ? `Notes (${noteCount})` : "Notes"}
+          </Text>
+        </TouchableOpacity>
       </View>
 
       <ScrollView
@@ -177,7 +200,7 @@ export function OnuDetailsScreen({ match, theme, onBack }: Props) {
 
             {details.warnings.length > 0 && (
               <View style={[styles.notesCard, { backgroundColor: theme.warningBg, borderColor: theme.warning }]}>
-                <Text style={[styles.notesTitle, { color: theme.warning }]}>Notes</Text>
+                <Text style={[styles.notesTitle, { color: theme.warning }]}>Info</Text>
                 {details.warnings.map((note, idx) => (
                   <Text key={idx} style={{ color: theme.warning, fontSize: 12 }}>
                     • {note}
@@ -211,6 +234,19 @@ export function OnuDetailsScreen({ match, theme, onBack }: Props) {
         onConfirm={handleConfirmReboot}
         theme={theme}
       />
+
+      <NotesModal
+        visible={notesVisible}
+        target={{
+          olt_short: details?.olt_short || match.olt_short,
+          onu_name: details?.description || match.description,
+          onu_id: details?.onu_id || match.onu_id,
+          pon_port: details?.pon_port || match.pon_port,
+        }}
+        theme={theme}
+        onClose={() => setNotesVisible(false)}
+        onChanged={() => loadDetails(true)}
+      />
     </View>
   );
 }
@@ -223,9 +259,9 @@ const styles = StyleSheet.create({
   topBar: {
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: 16,
+    paddingHorizontal: 14,
     paddingBottom: 10,
-    gap: 10,
+    gap: 8,
   },
   backBtn: {
     width: 38,
@@ -236,12 +272,21 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   topTitle: {
-    fontSize: 17,
+    fontSize: 16,
     fontWeight: "800",
     flex: 1,
   },
+  noteHeaderBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    height: 36,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
   scroll: {
-    paddingHorizontal: 16,
+    paddingHorizontal: 14,
     paddingBottom: 32,
     gap: 12,
   },

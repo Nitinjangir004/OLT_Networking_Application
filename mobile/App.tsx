@@ -1,15 +1,15 @@
-import React, { useEffect, useState } from "react";
-import { ActivityIndicator, View } from "react-native";
+import React, { useCallback, useEffect, useState } from "react";
+import { ActivityIndicator, BackHandler, View } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import Toast from "react-native-toast-message";
 import { ErrorBoundary } from "./src/components/ErrorBoundary";
 import { LoginScreen } from "./src/screens/LoginScreen";
+import { NotesScreen } from "./src/screens/NotesScreen";
 import { OnuDetailsScreen } from "./src/screens/OnuDetailsScreen";
 import { SearchScreen } from "./src/screens/SearchScreen";
 import { SettingsScreen } from "./src/screens/SettingsScreen";
 import { logout, setCachedBaseUrl, setUnauthorizedHandler } from "./src/services/api";
-import { initNotifications } from "./src/services/notifications";
 import {
   clearToken,
   DEFAULT_SERVER_URL,
@@ -25,6 +25,7 @@ type Screen =
   | { name: "login" }
   | { name: "search" }
   | { name: "details"; match: OnuMatch }
+  | { name: "notes" }
   | { name: "settings" };
 
 export default function App() {
@@ -32,10 +33,35 @@ export default function App() {
   const [serverUrl, setServerUrl] = useState(DEFAULT_SERVER_URL);
   const [username, setUsername] = useState("");
   const [themeMode, setThemeMode] = useState<ThemeMode>("light");
-  const [screen, setScreen] = useState<Screen>({ name: "login" });
+  const [stack, setStack] = useState<Screen[]>([{ name: "login" }]);
   const [statusRefreshKey, setStatusRefreshKey] = useState(0);
 
   const theme = getTheme(themeMode);
+  const currentScreen = stack[stack.length - 1] ?? { name: "login" };
+
+  const navigate = useCallback((next: Screen) => {
+    setStack((prev) => [...prev, next]);
+  }, []);
+
+  const resetTo = useCallback((next: Screen) => {
+    setStack([next]);
+  }, []);
+
+  const goBack = useCallback((): boolean => {
+    if (stack.length > 1) {
+      setStack((prev) => prev.slice(0, -1));
+      return true;
+    }
+    return false;
+  }, [stack.length]);
+
+  // Handle Android hardware / gesture back button inside the app
+  useEffect(() => {
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      return goBack();
+    });
+    return () => sub.remove();
+  }, [goBack]);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
@@ -44,7 +70,7 @@ export default function App() {
         text1: "Session expired",
         text2: "Please sign in again.",
       });
-      setScreen({ name: "login" });
+      resetTo({ name: "login" });
     });
 
     (async () => {
@@ -58,19 +84,18 @@ export default function App() {
       setCachedBaseUrl(url);
       setUsername(user);
       setThemeMode(mode);
-      setScreen(token ? { name: "search" } : { name: "login" });
-      await initNotifications();
+      resetTo(token ? { name: "search" } : { name: "login" });
       setBooting(false);
     })();
 
     return () => setUnauthorizedHandler(null);
-  }, []);
+  }, [resetTo]);
 
   async function handleLogout() {
     await logout();
     await clearToken();
     Toast.show({ type: "info", text1: "Logged out" });
-    setScreen({ name: "login" });
+    resetTo({ name: "login" });
   }
 
   return (
@@ -82,7 +107,7 @@ export default function App() {
             <View style={{ flex: 1, justifyContent: "center", alignItems: "center" }}>
               <ActivityIndicator size="large" color={theme.primary} />
             </View>
-          ) : screen.name === "login" ? (
+          ) : currentScreen.name === "login" ? (
             <LoginScreen
               initialServerUrl={serverUrl}
               initialUsername={username}
@@ -91,16 +116,18 @@ export default function App() {
                 setServerUrl(savedUrl);
                 setUsername(loggedUser);
                 setStatusRefreshKey((k) => k + 1);
-                setScreen({ name: "search" });
+                resetTo({ name: "search" });
               }}
             />
-          ) : screen.name === "details" ? (
+          ) : currentScreen.name === "details" ? (
             <OnuDetailsScreen
-              match={screen.match}
+              match={currentScreen.match}
               theme={theme}
-              onBack={() => setScreen({ name: "search" })}
+              onBack={goBack}
             />
-          ) : screen.name === "settings" ? (
+          ) : currentScreen.name === "notes" ? (
+            <NotesScreen theme={theme} onBack={goBack} />
+          ) : currentScreen.name === "settings" ? (
             <SettingsScreen
               serverUrl={serverUrl}
               username={username}
@@ -111,17 +138,18 @@ export default function App() {
               }}
               onThemeChanged={setThemeMode}
               onLogout={handleLogout}
-              onBack={() => setScreen({ name: "search" })}
+              onBack={goBack}
             />
           ) : (
             <SearchScreen
               theme={theme}
               statusRefreshKey={statusRefreshKey}
-              onSelectOnu={(match) => setScreen({ name: "details", match })}
-              onOpenSettings={() => setScreen({ name: "settings" })}
+              onSelectOnu={(match) => navigate({ name: "details", match })}
+              onOpenSettings={() => navigate({ name: "settings" })}
+              onOpenNotes={() => navigate({ name: "notes" })}
             />
           )}
-          <Toast />
+          <Toast topOffset={54} />
         </SafeAreaView>
       </SafeAreaProvider>
     </ErrorBoundary>

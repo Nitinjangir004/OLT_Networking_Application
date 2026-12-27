@@ -1,4 +1,4 @@
-"""Production FastAPI server exposing the Syrotech Multi-OLT manager API over LAN."""
+"""Production FastAPI server exposing the Syrotech Multi-OLT manager API over LAN/ngrok."""
 from __future__ import annotations
 
 import logging
@@ -32,6 +32,7 @@ from auth import (
     validate_auth_config,
     verify_app_credentials,
 )
+from notes_db import NotesStore
 from olt_service import OltSessionManager, UpstreamOltError
 
 APP_ENV = os.getenv("APP_ENV", "production").strip().lower()
@@ -55,6 +56,7 @@ def _normalize_ngrok_domain(raw: str) -> str | None:
 NGROK_DOMAIN = _normalize_ngrok_domain(os.getenv("NGROK_DOMAIN", ""))
 
 olt_manager = OltSessionManager()
+notes_store = NotesStore()
 
 
 def _attach_ngrok_if_enabled(fastapi_app: FastAPI) -> None:
@@ -67,7 +69,6 @@ def _attach_ngrok_if_enabled(fastapi_app: FastAPI) -> None:
             "NGROK_ENABLED=true requires a valid NGROK_AUTHTOKEN in backend/.env."
         )
 
-    # Validate secrets & OLT config BEFORE opening a public tunnel
     validate_auth_config()
     olt_manager.configure_from_env()
 
@@ -89,11 +90,15 @@ def _attach_ngrok_if_enabled(fastapi_app: FastAPI) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # Fail fast on missing/placeholder secrets or OLT config
     validate_auth_config()
     olt_manager.configure_from_env()
-    logger.info("Starting Syrotech OLT Manager API (env=%s, docs=%s)", APP_ENV, ENABLE_DOCS)
-    # Best-effort OLT connection: server stays up so technicians can tap Retry/Reconnect
+    notes_store.init_db()
+    logger.info(
+        "Starting Syrotech OLT Manager API (env=%s, docs=%s, notes_db=%s)",
+        APP_ENV,
+        ENABLE_DOCS,
+        notes_store.db_path,
+    )
     statuses = olt_manager.connect_all()
     up = sum(1 for s in statuses if s["connected"])
     logger.info("Initial OLT connection check: %d/%d connected", up, len(statuses))
@@ -104,7 +109,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="Syrotech OLT Manager API",
-    version="1.0.0",
+    version="1.1.0",
     description="Direct-HTTP local LAN API for Syrotech GPON OLTs (no browser automation, no CSV).",
     docs_url="/docs" if ENABLE_DOCS else None,
     redoc_url="/redoc" if ENABLE_DOCS else None,
@@ -118,7 +123,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
     allow_credentials=_cors_raw != "*",
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "ngrok-skip-browser-warning"],
 )
 
@@ -132,7 +137,6 @@ async def security_headers_middleware(request: Request, call_next):
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
     if request.url.path.startswith("/api/"):
-        # Never cache responses containing PPPoE/Wi-Fi secrets or JWTs
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -148,12 +152,24 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
 
 def _client_ip(request: Request) -> str:
     peer = request.client.host if request.client else "unknown"
-    # Trust X-Forwarded-For only from local loopback proxy (e.g., ngrok tunnel)
     if peer in {"127.0.0.1", "::1"}:
         forwarded = request.headers.get("x-forwarded-for", "").strip()
         if forwarded:
             return forwarded.split(",")[0].strip()
     return peer
+
+
+def _attach_note_counts(items: list[dict[str, Any]], olt_short: str | None = None) -> None:
+    cache: dict[str, dict[str, int]] = {}
+    for item in items:
+        short = str(olt_short or item.get("olt_short") or "")
+        if not short:
+            item["note_count"] = 0
+            continue
+        if short not in cache:
+            cache[short] = notes_store.get_note_counts_by_olt(short)
+        key = str(item.get("description") or item.get("onu_id") or "").strip().lower()
+        item["note_count"] = cache[short].get(key, 0)
 
 
 # ---------------------------------------------------------------------------
@@ -186,6 +202,18 @@ class RebootRequest(BaseModel):
     olt_short: str = Field(..., min_length=1, max_length=64)
     reboot_href: str = Field(..., min_length=1, max_length=256)
     confirm: bool = False
+
+
+class NoteCreateRequest(BaseModel):
+    olt_short: str = Field(..., min_length=1, max_length=64)
+    onu_name: str = Field(..., min_length=1, max_length=128)
+    onu_id: str = Field(default="", max_length=64)
+    pon_port: str = Field(default="", max_length=32)
+    note: str = Field(..., min_length=1, max_length=1000)
+
+
+class NoteUpdateRequest(BaseModel):
+    note: str = Field(..., min_length=1, max_length=1000)
 
 
 # ---------------------------------------------------------------------------
@@ -241,7 +269,7 @@ def logout(
 
 
 # ---------------------------------------------------------------------------
-# 2. OLT Status & Connection Control
+# 2. OLT Status, Reconnect & Browse By Port ID
 # ---------------------------------------------------------------------------
 @app.get("/api/olts/status")
 def olts_status(_user: str = Depends(get_current_user)) -> dict[str, Any]:
@@ -268,18 +296,47 @@ def olts_reconnect(request: Request, user: str = Depends(get_current_user)) -> d
     }
 
 
+@app.get("/api/olts/{olt_short}/ports/{ponid}/onus")
+def list_port_onus(
+    olt_short: str = ApiPath(..., min_length=1, max_length=64),
+    ponid: int = ApiPath(..., ge=1, le=64),
+    include_rx: bool = Query(default=True),
+    _user: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        data = olt_manager.get_port_onus(olt_short, ponid, include_rx=include_rx)
+        _attach_note_counts(data["onus"], olt_short=olt_short)
+        return data
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ConnectionError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except UpstreamOltError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
 # ---------------------------------------------------------------------------
-# 3. ONU Search
+# 3. ONU Search (Case-Insensitive, Separated 200 First Then 201)
 # ---------------------------------------------------------------------------
 @app.get("/api/onus/search")
 def search_onus(
     request: Request,
     q: str = Query(..., min_length=1, max_length=100, description="Customer name, ONU ID, or serial/Info"),
+    olt: str = Query(default="all", max_length=16, description="Optional OLT filter: all, 200, or 201"),
+    include_rx: bool = Query(default=True),
     user: str = Depends(get_current_user),
 ) -> dict[str, Any]:
-    logger.info("Search q='%s' by user='%s' (%s)", q.strip(), user, _client_ip(request))
+    logger.info("Search q='%s' olt='%s' by user='%s' (%s)", q.strip().lower(), olt, user, _client_ip(request))
     try:
-        return olt_manager.search_onus(q)
+        result = olt_manager.search_onus(q, olt_filter=olt, include_rx=include_rx)
+        for group in result.get("groups", []):
+            _attach_note_counts(group["matches"], olt_short=group["olt_short"])
+        _attach_note_counts(result.get("matches", []))
+        return result
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except ConnectionError as exc:
@@ -297,7 +354,7 @@ def onu_details(
     _user: str = Depends(get_current_user),
 ) -> dict[str, Any]:
     try:
-        return olt_manager.get_onu_details(
+        details = olt_manager.get_onu_details(
             payload.olt_short,
             optical_href=payload.optical_href,
             config_href=payload.config_href,
@@ -307,6 +364,10 @@ def onu_details(
             onu_id=payload.onu_id,
             status=payload.status,
         )
+        details["note_count"] = len(
+            notes_store.list_notes(olt_short=details["olt_short"], onu_name=details["description"])
+        )
+        return details
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
@@ -325,7 +386,11 @@ def onu_details_by_ids(
     _user: str = Depends(get_current_user),
 ) -> dict[str, Any]:
     try:
-        return olt_manager.get_onu_details_by_ids(olt_short, ponid, onuid)
+        details = olt_manager.get_onu_details_by_ids(olt_short, ponid, onuid)
+        details["note_count"] = len(
+            notes_store.list_notes(olt_short=details["olt_short"], onu_name=details["description"])
+        )
+        return details
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
@@ -375,6 +440,66 @@ def reboot_onu(
     except UpstreamOltError as exc:
         logger.error("Upstream reboot error on olt=%s: %s", payload.olt_short, exc)
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# 6. Notes / Remarks CRUD (SQLite)
+# ---------------------------------------------------------------------------
+@app.get("/api/notes")
+def list_notes(
+    olt_short: str | None = Query(default=None, max_length=16),
+    onu_name: str | None = Query(default=None, max_length=128),
+    q: str | None = Query(default=None, max_length=100),
+    _user: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    notes = notes_store.list_notes(olt_short=olt_short, onu_name=onu_name, q=q)
+    return {"notes": notes, "count": len(notes)}
+
+
+@app.post("/api/notes", status_code=status.HTTP_201_CREATED)
+def create_note(
+    payload: NoteCreateRequest,
+    user: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    if not payload.note.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Note cannot be empty.")
+    created = notes_store.create_note(
+        olt_short=payload.olt_short,
+        onu_name=payload.onu_name,
+        onu_id=payload.onu_id,
+        pon_port=payload.pon_port,
+        note=payload.note,
+        created_by=user,
+    )
+    logger.info("Note #%d created by user='%s' for %s (%s)", created["id"], user, created["onu_name"], created["olt_short"])
+    return created
+
+
+@app.put("/api/notes/{note_id}")
+def update_note(
+    note_id: int = ApiPath(..., ge=1),
+    payload: NoteUpdateRequest = ...,
+    user: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    if not payload.note.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Note cannot be empty.")
+    updated = notes_store.update_note(note_id, note=payload.note)
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found.")
+    logger.info("Note #%d updated by user='%s'", note_id, user)
+    return updated
+
+
+@app.delete("/api/notes/{note_id}")
+def delete_note(
+    note_id: int = ApiPath(..., ge=1),
+    user: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    deleted = notes_store.delete_note(note_id)
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found.")
+    logger.info("Note #%d deleted by user='%s'", note_id, user)
+    return {"success": True, "deleted_id": note_id}
 
 
 if __name__ == "__main__":

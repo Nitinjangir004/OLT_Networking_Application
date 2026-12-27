@@ -6,6 +6,7 @@ export interface OltStatus {
   active_origin: string | null;
   connected: boolean;
   response_time_ms: number | null;
+  port_count?: number;
   error: string | null;
 }
 
@@ -33,17 +34,45 @@ export interface OnuMatch {
   onuid: string | null;
   onu_id: string;
   status: string;
+  rx_optical_level: string;
+  rx_dbm: number | null;
+  note_count: number;
   optical_href: string | null;
   config_href: string | null;
   reboot_href: string | null;
   can_reboot: boolean;
 }
 
+export interface SearchGroup {
+  olt_short: string;
+  matches: OnuMatch[];
+  count: number;
+}
+
 export interface SearchResponse {
   query: string;
   connected_olts: string[];
+  groups: SearchGroup[];
   matches: OnuMatch[];
   warnings: string[];
+}
+
+export interface PortOption {
+  value: number;
+  label: string;
+}
+
+export interface PortOnusResponse {
+  olt_short: string;
+  olt_origin: string;
+  ponid: number;
+  pon_port: string;
+  total_ports: number;
+  ports: PortOption[];
+  onu_count: string;
+  online_count: number;
+  total_count: number;
+  onus: OnuMatch[];
 }
 
 export interface WanEntry {
@@ -57,6 +86,7 @@ export interface WanEntry {
 
 export interface WifiEntry {
   ssid: string;
+  band?: string;
   name: string;
   shared_key: string;
 }
@@ -71,6 +101,7 @@ export interface OnuDetails {
   status: string;
   rx_optical_level: string;
   rx_dbm: number | null;
+  note_count?: number;
   wan: WanEntry[];
   wifi: WifiEntry[];
   can_reboot: boolean;
@@ -83,4 +114,21 @@ export interface RebootResponse {
   olt_short: string;
   message: string;
   alert_text: string | null;
+}
+
+export interface OnuNote {
+  id: number;
+  olt_short: string;
+  onu_name: string;
+  onu_id: string;
+  pon_port: string;
+  note: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NotesListResponse {
+  notes: OnuNote[];
+  count: number;
 }

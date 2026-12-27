@@ -1,11 +1,12 @@
-import React, { useState } from "react";
+import React from "react";
 import { StyleSheet, Text, TouchableOpacity, View } from "react-native";
-import * as Clipboard from "expo-clipboard";
-import * as Haptics from "expo-haptics";
-import Toast from "react-native-toast-message";
 import { Ionicons } from "@expo/vector-icons";
 import type { AppTheme } from "../theme";
 import type { WifiEntry } from "../types";
+import * as Clipboard from "expo-clipboard";
+import * as Haptics from "expo-haptics";
+import Toast from "react-native-toast-message";
+import { useState } from "react";
 
 interface Props {
   entries: WifiEntry[];
@@ -33,16 +34,40 @@ export function WifiCard({ entries, theme }: Props) {
         entries.map((wifi, idx) => {
           const key = `${wifi.ssid}-${idx}`;
           const isShown = !!revealed[key];
+          const bandLabel = wifi.band || "";
           return (
             <View
               key={key}
               style={[styles.subCard, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }]}
             >
               <View style={styles.ssidBadgeRow}>
-                <Ionicons name="wifi" size={15} color={theme.primary} />
-                <Text style={[styles.ssidLabel, { color: theme.primary }]}>
-                  {wifi.ssid || `SSID${idx + 1}`}
-                </Text>
+                <View style={styles.ssidLeft}>
+                  <Ionicons name="wifi" size={15} color={theme.primary} />
+                  <Text style={[styles.ssidLabel, { color: theme.primary }]}>
+                    {wifi.ssid || `SSID${idx + 1}`}
+                  </Text>
+                </View>
+                {!!bandLabel && (
+                  <View
+                    style={[
+                      styles.bandPill,
+                      {
+                        backgroundColor:
+                          bandLabel === "5GHz" ? theme.primary : theme.successBg,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        fontWeight: "800",
+                        color: bandLabel === "5GHz" ? "#FFFFFF" : theme.success,
+                      }}
+                    >
+                      {bandLabel}
+                    </Text>
+                  </View>
+                )}
               </View>
 
               <View style={styles.fieldRow}>
@@ -118,11 +143,22 @@ const styles = StyleSheet.create({
   ssidBadgeRow: {
     flexDirection: "row",
     alignItems: "center",
+    justifyContent: "space-between",
+    gap: 6,
+  },
+  ssidLeft: {
+    flexDirection: "row",
+    alignItems: "center",
     gap: 6,
   },
   ssidLabel: {
     fontSize: 13,
     fontWeight: "700",
+  },
+  bandPill: {
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: 999,
   },
   fieldRow: {
     flexDirection: "row",

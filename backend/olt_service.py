@@ -4,7 +4,7 @@ Constraints preserved:
   - No browser automation (Playwright/Selenium/Chrome)
   - No CSV exports
   - Strict 10-second per-OLT connection budget with HTTPS/HTTP fallback
-  - Automatic single re-login retry if an OLT session expires (returns lgform)
+  - Automatic single re-login retry if an OLT session expires or returns malformed HTML
   - Strict allow-list validation: only explicit ONU Reboot (who=1) can change state
   - Zero sensitive values (OLT password, PPPoE creds, Wi-Fi keys) written to logs
 """
@@ -25,7 +25,7 @@ from typing import Any
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from requests.exceptions import RequestException
 from urllib3.exceptions import InsecureRequestWarning
 
@@ -34,6 +34,14 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CLI_SCRIPT_PATH = PROJECT_ROOT / "olt_onu_optical_lookup_v6.py"
 _PLACEHOLDER_PREFIXES = ("CHANGE_ME", "YOUR_", "REPLACE_")
+
+# Confirmed hardware PON port counts
+EXPECTED_PON_PORTS_BY_OLT: dict[str, int] = {
+    "200": 8,
+    "201": 16,
+}
+_RX_FETCH_WORKERS = 4
+_RX_FETCH_TIMEOUT = 6.0
 
 
 def _load_cli_module() -> Any:
@@ -58,6 +66,15 @@ warnings.simplefilter("ignore", InsecureRequestWarning)
 def _is_placeholder(value: str) -> bool:
     upper = value.strip().upper()
     return any(upper.startswith(p) for p in _PLACEHOLDER_PREFIXES)
+
+
+def _olt_sort_key(short_name: str) -> tuple[int, str]:
+    """Always order OLT 200 first, then OLT 201, then any other OLT."""
+    if short_name == "200":
+        return (0, short_name)
+    if short_name == "201":
+        return (1, short_name)
+    return (2, short_name)
 
 
 def validate_olt_config() -> None:
@@ -96,6 +113,228 @@ def parse_rx_dbm(rx_text: str | None) -> float | None:
         return round(float(match.group(1)), 3)
     except ValueError:
         return None
+
+
+def _is_session_lost_html(html: str) -> bool:
+    """Detect login pages, JS/meta redirects to login, or empty auth-dropped responses."""
+    if not html or len(html.strip()) < 20:
+        return True
+    if olt_v6.is_login_page(html):
+        return True
+    lowered = html.lower()
+    if "location" in lowered and ("login.html" in lowered or "/action/login" in lowered):
+        if "onuauthinfo" not in lowered and "port id" not in lowered:
+            return True
+    if 'http-equiv="refresh"' in lowered and "login" in lowered:
+        return True
+    soup = BeautifulSoup(html, "html.parser")
+    for form in soup.find_all("form"):
+        if form.find("input", attrs={"type": re.compile(r"^password$", re.I)}) and (
+            form.find("input", attrs={"name": re.compile(r"^user", re.I)})
+        ):
+            return True
+    return False
+
+
+def _extract_pon_and_onu_from_onu_id(onu_id: str) -> tuple[str | None, str | None]:
+    """Parse 'GPON0/6:25' -> ('6', '25')."""
+    match = re.search(r"/\s*(\d+)\s*:\s*(\d+)", onu_id or "")
+    if match:
+        return match.group(1), match.group(2)
+    return None, None
+
+
+def _parse_pon_and_onu_from_href(href: str | None) -> tuple[str | None, str | None]:
+    if not href:
+        return None, None
+    params = parse_qs(urlsplit(href).query)
+    pon = params.get("ponid", [None])[0]
+    onu = params.get("onuid", [None])[0]
+    return pon, onu
+
+
+def _extract_onu_count_from_page(html: str) -> str | None:
+    """Read the OLT UI's 'ONU Count' input box (e.g. '25/30')."""
+    soup = BeautifulSoup(html, "html.parser")
+    ctrl = olt_v6.labeled_control(soup, "ONU Count", ("input",))
+    if isinstance(ctrl, Tag):
+        val = str(ctrl.get("value") or "").strip()
+        if val:
+            return val
+    match = re.search(r"ONU\s*Count\s*:?\s*(\d+\s*/\s*\d+)", soup.get_text(" ", strip=True), re.I)
+    return match.group(1).replace(" ", "") if match else None
+
+
+def _infer_wifi_band(label: str) -> str | None:
+    upper = (label or "").upper()
+    if "WIFI0" in upper or "5G" in upper:
+        return "5GHz"
+    if "WIFI1" in upper or "2.4G" in upper or "24G" in upper:
+        return "2.4GHz"
+    return None
+
+
+def _select_and_label_wifi_ssids(raw_entries: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Per spec: show only the first WIFI0 (5GHz) and first WIFI1 (2.4GHz) SSIDs.
+
+    If firmware exposes plain SSID labels (SSID1, SSID2...) without WIFI0/WIFI1 tags,
+    keep all fetched entries cleanly without dropping them.
+    """
+    if not raw_entries:
+        return []
+
+    has_band_tags = any(_infer_wifi_band(e.get("SSID", "")) is not None for e in raw_entries)
+    if not has_band_tags:
+        return [
+            {
+                "ssid": str(e.get("SSID") or ""),
+                "band": "",
+                "name": str(e.get("Name") or ""),
+                "shared_key": str(e.get("Shared Key") or ""),
+            }
+            for e in raw_entries
+        ]
+
+    picked_5g: dict[str, str] | None = None
+    picked_24g: dict[str, str] | None = None
+    extras: list[dict[str, str]] = []
+
+    for e in raw_entries:
+        label = str(e.get("SSID") or "")
+        band = _infer_wifi_band(label)
+        item = {
+            "ssid": label,
+            "band": band or "",
+            "name": str(e.get("Name") or ""),
+            "shared_key": str(e.get("Shared Key") or ""),
+        }
+        if band == "5GHz":
+            if picked_5g is None:
+                picked_5g = item
+        elif band == "2.4GHz":
+            if picked_24g is None:
+                picked_24g = item
+        else:
+            extras.append(item)
+
+    ordered: list[dict[str, str]] = []
+    if picked_5g:
+        ordered.append(picked_5g)
+    if picked_24g:
+        ordered.append(picked_24g)
+    ordered.extend(extras)
+    return ordered
+
+
+def _fetch_all_wifi_ssids_readonly(
+    session: requests.Session, wifi_url: str, initial_html: str
+) -> tuple[list[dict[str, str]], str | None]:
+    """Read-only multi-SSID extraction (never submits/commits Wi-Fi edit forms)."""
+    soup = BeautifulSoup(initial_html, "html.parser")
+    ssid_select, _ = olt_v6.find_wifi_ssid_container(soup)
+    if not isinstance(ssid_select, Tag):
+        return [], None
+
+    options = [
+        {
+            "value": str(opt.get("value", olt_v6.clean_text(opt.get_text(" ", strip=True)))),
+            "label": olt_v6.clean_text(opt.get_text(" ", strip=True)),
+        }
+        for opt in ssid_select.find_all("option")
+        if not opt.has_attr("disabled") and olt_v6.clean_text(opt.get_text(" ", strip=True))
+    ]
+
+    first_ssid = olt_v6.parse_current_wifi_ssid(soup)
+    if not options or len(options) == 1:
+        return ([first_ssid] if first_ssid else []), None
+
+    # 1) Try existing CLI JS array & switch/case extractor
+    js_ssids = olt_v6.extract_js_wifi_ssids(initial_html, options)
+    if js_ssids:
+        if first_ssid:
+            for item in js_ssids:
+                if item["_ssid_value"] == first_ssid["_ssid_value"]:
+                    for k, v in first_ssid.items():
+                        if v and not item.get(k):
+                            item[k] = v
+        return js_ssids, None
+
+    # 2) Try JSON/object-literal JS definitions often used by newer Syrotech firmwares
+    scripts = "\n".join(s.get_text() for s in soup.find_all("script") if s.get_text())
+    if scripts:
+        obj_matches = re.findall(
+            r"""\{[^{}]*?(?:ssid|name)['"]?\s*:\s*['"]([^'"]*)['"][^{}]*?(?:shared_?key|key|psk|pwd)['"]?\s*:\s*['"]([^'"]*)['"][^{}]*?\}""",
+            scripts,
+            re.I | re.S,
+        )
+        if len(obj_matches) >= 2:
+            results = []
+            for idx, opt in enumerate(options):
+                if idx >= len(obj_matches):
+                    break
+                results.append(
+                    {
+                        "SSID": opt["label"],
+                        "_ssid_value": opt["value"],
+                        "Name": obj_matches[idx][0],
+                        "Shared Key": obj_matches[idx][1],
+                    }
+                )
+            return results, None
+
+    # 3) Try safe read-only GET query parameter switching (prioritize WIFI0 + WIFI1 first!)
+    first_val = first_ssid["_ssid_value"] if first_ssid else options[0]["value"]
+    results_by_val: dict[str, dict[str, str]] = {}
+    if first_ssid:
+        results_by_val[first_val] = first_ssid
+
+    # Only probe SSIDs we actually care about (first WIFI0, first WIFI1, or next SSID)
+    candidate_params = list(olt_v6.detect_ssid_query_param(initial_html, ssid_select))
+    for extra in ("wlanid", "wifi_id", "idx", "id"):
+        if extra not in candidate_params:
+            candidate_params.append(extra)
+
+    second_opt = next((opt for opt in options if opt["value"] != first_val), None)
+    working_param: str | None = None
+    if second_opt:
+        for param in candidate_params:
+            test_url = olt_v6.with_query_param(wifi_url, param, second_opt["value"])
+            try:
+                resp = olt_v6.request_page(session, "GET", test_url, headers={"Referer": wifi_url})
+                if _is_session_lost_html(resp.text):
+                    raise SessionExpiredError("Session expired while reading Wi-Fi SSIDs.")
+                parsed = olt_v6.parse_current_wifi_ssid(BeautifulSoup(resp.text, "html.parser"))
+                if parsed and parsed["_ssid_value"] == second_opt["value"]:
+                    working_param = param
+                    results_by_val[second_opt["value"]] = parsed
+                    break
+            except RequestException:
+                continue
+
+    if working_param:
+        for opt in options:
+            if opt["value"] in results_by_val:
+                continue
+            url = olt_v6.with_query_param(wifi_url, working_param, opt["value"])
+            try:
+                resp = olt_v6.request_page(session, "GET", url, headers={"Referer": wifi_url})
+                if _is_session_lost_html(resp.text):
+                    continue
+                parsed = olt_v6.parse_current_wifi_ssid(BeautifulSoup(resp.text, "html.parser"))
+                if parsed:
+                    results_by_val[opt["value"]] = parsed
+            except RequestException:
+                continue
+        ordered = [results_by_val[opt["value"]] for opt in options if opt["value"] in results_by_val]
+        return ordered, None
+
+    # Clean end-user note (no developer --debug instructions!)
+    other_labels = [opt["label"] for opt in options if opt["value"] != first_val]
+    note = (
+        f"Showing primary SSID only; additional SSIDs ({', '.join(other_labels[:4])}) "
+        "require firmware-side selection and are not readable over GET."
+    )
+    return ([first_ssid] if first_ssid else []), note
 
 
 def validate_safe_relative_href(href: str, allowed_filenames: set[str]) -> str:
@@ -144,7 +383,6 @@ def validate_reboot_href(reboot_href: str) -> str:
 
 
 def _clone_session(base_session: requests.Session) -> requests.Session:
-    """Create a thread-local copy of an authenticated requests.Session."""
     cloned = requests.Session()
     cloned.headers.update(dict(base_session.headers))
     cloned.verify = base_session.verify
@@ -153,21 +391,12 @@ def _clone_session(base_session: requests.Session) -> requests.Session:
     return cloned
 
 
-def _parse_pon_and_onu_from_href(href: str | None) -> tuple[str | None, str | None]:
-    if not href:
-        return None, None
-    params = parse_qs(urlsplit(href).query)
-    pon = params.get("ponid", [None])[0]
-    onu = params.get("onuid", [None])[0]
-    return pon, onu
-
-
 class UpstreamOltError(RuntimeError):
     """Raised when a connected OLT returns an unexpected HTTP/network error."""
 
 
 class SessionExpiredError(RuntimeError):
-    """Raised internally when an OLT returns lgform mid-request."""
+    """Raised internally when an OLT returns login/redirect HTML mid-request."""
 
 
 @dataclass
@@ -178,16 +407,19 @@ class ManagedOlt:
     active_origin: str | None = None
     response_time_ms: int | None = None
     error: str | None = None
+    port_count: int = 0
     client: Any | None = None
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     def to_status_dict(self) -> dict[str, Any]:
+        expected = EXPECTED_PON_PORTS_BY_OLT.get(self.short_name)
         return {
             "olt_short": self.short_name,
             "configured_origin": self.configured_origin,
             "active_origin": self.active_origin,
             "connected": self.connected,
             "response_time_ms": self.response_time_ms,
+            "port_count": self.port_count or expected or 0,
             "error": self.error,
         }
 
@@ -204,7 +436,6 @@ class OltSessionManager:
         self._order: list[str] = []
 
     def configure_from_env(self) -> None:
-        """Load and validate OLT connection settings strictly from environment."""
         validate_olt_config()
         self.close_all()
 
@@ -223,8 +454,15 @@ class OltSessionManager:
         for origin in self.urls:
             _, short_name = olt_v6.extract_host_and_short_name(origin)
             key = short_name if short_name not in self._entries else f"{short_name}-{len(self._order) + 1}"
-            self._entries[key] = ManagedOlt(configured_origin=origin, short_name=key)
+            self._entries[key] = ManagedOlt(
+                configured_origin=origin,
+                short_name=key,
+                port_count=EXPECTED_PON_PORTS_BY_OLT.get(key, 0),
+            )
             self._order.append(key)
+
+        # Always show OLT 200 first, then OLT 201
+        self._order.sort(key=_olt_sort_key)
 
     def close_all(self) -> None:
         for entry in self._entries.values():
@@ -248,7 +486,7 @@ class OltSessionManager:
 
             session = requests.Session()
             session.headers.update({"User-Agent": olt_v6.USER_AGENT})
-            session.verify = False  # Device-local self-signed HTTPS certificate
+            session.verify = False
 
             start = time.monotonic()
             deadline = start + olt_v6.CONNECT_BUDGET_SECONDS
@@ -257,9 +495,9 @@ class OltSessionManager:
                     session, entry.configured_origin, self.username, self.password, deadline
                 )
                 verify_page = olt_v6.request_page(session, "GET", list_url, deadline=deadline)
-                if olt_v6.is_login_page(verify_page.text):
-                    raise RuntimeError("OLT returned the login page instead of ONU AuthList.")
-                olt_v6.get_port_options(BeautifulSoup(verify_page.text, "html.parser"))
+                if _is_session_lost_html(verify_page.text):
+                    raise RuntimeError("OLT returned login page instead of ONU AuthList.")
+                _, ports = olt_v6.get_port_options(BeautifulSoup(verify_page.text, "html.parser"))
                 active_host, _ = olt_v6.extract_host_and_short_name(active_origin)
                 elapsed_ms = int((time.monotonic() - start) * 1000)
 
@@ -273,9 +511,14 @@ class OltSessionManager:
                 entry.active_origin = active_origin
                 entry.connected = True
                 entry.response_time_ms = elapsed_ms
+                entry.port_count = len(ports)
                 entry.error = None
                 logger.info(
-                    "Connected to OLT %s (%s) in %dms", entry.short_name, active_origin, elapsed_ms
+                    "Connected to OLT %s (%s) in %dms (%d PON ports)",
+                    entry.short_name,
+                    active_origin,
+                    elapsed_ms,
+                    len(ports),
                 )
             except Exception as exc:
                 session.close()
@@ -318,32 +561,145 @@ class OltSessionManager:
                 raise ConnectionError(entry.error or f"OLT {entry.short_name} is unreachable.")
             return entry.client
 
-    def _scan_entry(self, entry: ManagedOlt, query: str) -> tuple[list[dict[str, Any]], list[str]]:
+    def _load_authlist_page(self, entry: ManagedOlt) -> tuple[Any, requests.Response, list[dict[str, str]]]:
+        """Fetch ONU AuthList HTML and extract PON port options; detects dropped sessions."""
         client = self._ensure_client(entry)
         try:
-            with entry.lock:
-                initial = olt_v6.request_page(client.session, "GET", client.list_url)
-                if olt_v6.is_login_page(initial.text):
-                    raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
-                soup = BeautifulSoup(initial.text, "html.parser")
-                _, ports = olt_v6.get_port_options(soup)
-                base_session_snapshot = (
-                    _clone_session(client.session) if self.scan_concurrency > 1 else None
-                )
+            resp = olt_v6.request_page(client.session, "GET", client.list_url)
         except RequestException as exc:
             raise UpstreamOltError(f"OLT {entry.short_name} AuthList request failed: {exc}") from exc
 
-        warnings_list: list[str] = []
-        if len(ports) != olt_v6.EXPECTED_PON_PORT_COUNT:
-            warnings_list.append(
-                f"OLT {entry.short_name} exposed {len(ports)} port(s) instead of "
-                f"{olt_v6.EXPECTED_PON_PORT_COUNT}."
+        if _is_session_lost_html(resp.text):
+            raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        try:
+            _, ports = olt_v6.get_port_options(soup)
+        except RuntimeError as exc:
+            # Often happens when an OLT returns a session-timeout stub or frame wrapper
+            logger.warning("OLT %s AuthList missing Port ID dropdown; treating as stale session", entry.short_name)
+            raise SessionExpiredError(str(exc)) from exc
+
+        entry.port_count = len(ports)
+        return client, resp, ports
+
+    def _fetch_rx_for_items(
+        self, client: Any, items: list[dict[str, Any]], max_items: int = 80
+    ) -> None:
+        """Populate rx_optical_level and rx_dbm in-place using safe read-only GETs."""
+        targets = [it for it in items if it.get("optical_href")][:max_items]
+        if not targets:
+            return
+
+        base_session = _clone_session(client.session)
+
+        def fetch_one(item: dict[str, Any]) -> tuple[dict[str, Any], str, float | None]:
+            sess = _clone_session(base_session)
+            try:
+                url = urljoin(client.list_url, str(item["optical_href"]))
+                resp = olt_v6.request_page(
+                    sess,
+                    "GET",
+                    url,
+                    headers={"Referer": client.list_url},
+                    timeout=_RX_FETCH_TIMEOUT,
+                )
+                if _is_session_lost_html(resp.text):
+                    return item, "Not reported", None
+                optical_map = olt_v6.parse_optical_table(resp.text)
+                rx_text = (
+                    olt_v6.get_value_case_insensitive(optical_map, "Rx optical level")
+                    or "Not reported"
+                )
+                return item, rx_text, parse_rx_dbm(rx_text)
+            except Exception:
+                return item, "Not reported", None
+            finally:
+                sess.close()
+
+        try:
+            with ThreadPoolExecutor(max_workers=_RX_FETCH_WORKERS) as pool:
+                futures = [pool.submit(fetch_one, it) for it in targets]
+                for fut in as_completed(futures):
+                    item, rx_text, rx_dbm = fut.result()
+                    item["rx_optical_level"] = rx_text
+                    item["rx_dbm"] = rx_dbm
+        finally:
+            base_session.close()
+
+    @staticmethod
+    def _row_to_item(
+        entry: ManagedOlt,
+        client: Any,
+        row: dict[str, Any],
+        fallback_pon_label: str = "",
+    ) -> dict[str, Any]:
+        onu_id_str = str(row.get("ONU ID", ""))
+        optical_href = row.get("_optical_href")
+        config_href = row.get("_config_href")
+        reboot_href = row.get("_reboot_href")
+
+        # Always prefer the real PON ID parsed from ONU ID (e.g. GPON0/6:25 -> PON6)
+        pon_from_id, onu_from_id = _extract_pon_and_onu_from_onu_id(onu_id_str)
+        pon_from_href, onu_from_href = _parse_pon_and_onu_from_href(
+            optical_href or config_href or reboot_href
+        )
+        ponid = pon_from_id or pon_from_href
+        onuid = onu_from_id or onu_from_href
+        pon_port = f"PON{ponid}" if ponid else fallback_pon_label
+        desc = str(row.get("Descriptions", "") or onu_id_str)
+
+        return {
+            "olt_short": entry.short_name,
+            "olt_origin": client.origin,
+            "display_name": f"{desc} ({entry.short_name})",
+            "description": desc,
+            "pon_port": pon_port,
+            "ponid": ponid,
+            "onuid": onuid,
+            "onu_id": onu_id_str,
+            "status": str(row.get("Status", "")),
+            "rx_optical_level": "Not reported",
+            "rx_dbm": None,
+            "optical_href": optical_href,
+            "config_href": config_href,
+            "reboot_href": reboot_href,
+            "can_reboot": bool(reboot_href),
+        }
+
+    def _scan_entry(
+        self, entry: ManagedOlt, query: str, include_rx: bool = True
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        with entry.lock:
+            client, initial, ports = self._load_authlist_page(entry)
+            base_session_snapshot = (
+                _clone_session(client.session) if self.scan_concurrency > 1 else None
             )
 
-        term = query.casefold()
+        warnings_list: list[str] = []
+        expected_ports = EXPECTED_PON_PORTS_BY_OLT.get(entry.short_name)
+        if expected_ports and len(ports) != expected_ports:
+            warnings_list.append(
+                f"OLT {entry.short_name} exposed {len(ports)} port(s) (expected {expected_ports})."
+            )
+
+        term = query.strip().casefold()
         raw_matches: list[dict[str, Any]] = []
         seen_keys: set[tuple[str, str]] = set()
         failed_ports: list[str] = []
+
+        def collect_rows(port: dict[str, str], rows: list[dict[str, Any]]) -> None:
+            for row in rows:
+                if not any(
+                    term in str(row.get(field, "")).casefold()
+                    for field in ("Descriptions", "ONU ID", "Info")
+                ):
+                    continue
+                dedupe_key = (str(row.get("ONU ID", "")), str(row.get("_optical_href", "")))
+                if dedupe_key in seen_keys:
+                    continue
+                seen_keys.add(dedupe_key)
+                raw_matches.append(self._row_to_item(entry, client, row, port["label"]))
 
         def fetch_one(port: dict[str, str]) -> tuple[dict[str, str], list[dict[str, Any]]]:
             sess = (
@@ -353,7 +709,7 @@ class OltSessionManager:
             )
             try:
                 resp = olt_v6.fetch_port_page(sess, client.list_url, initial, query, port)
-                if olt_v6.is_login_page(resp.text):
+                if _is_session_lost_html(resp.text):
                     raise SessionExpiredError(f"Session expired on OLT {entry.short_name} during search.")
                 return port, olt_v6.parse_onu_rows(resp.text)
             finally:
@@ -372,7 +728,7 @@ class OltSessionManager:
                         except Exception:
                             failed_ports.append(f"OLT {entry.short_name}/port")
                             continue
-                        self._collect_matching_rows(entry, client, port, rows, term, seen_keys, raw_matches)
+                        collect_rows(port, rows)
             finally:
                 if base_session_snapshot is not None:
                     base_session_snapshot.close()
@@ -386,68 +742,43 @@ class OltSessionManager:
                     except Exception:
                         failed_ports.append(f"OLT {entry.short_name}/{port['label']}")
                         continue
-                    self._collect_matching_rows(entry, client, port, rows, term, seen_keys, raw_matches)
+                    collect_rows(port, rows)
+
+        if include_rx and raw_matches:
+            self._fetch_rx_for_items(client, raw_matches)
 
         if failed_ports:
             warnings_list.append("Failed ports: " + ", ".join(failed_ports))
         return raw_matches, warnings_list
 
-    @staticmethod
-    def _collect_matching_rows(
-        entry: ManagedOlt,
-        client: Any,
-        port: dict[str, str],
-        rows: list[dict[str, Any]],
-        term: str,
-        seen_keys: set[tuple[str, str]],
-        out: list[dict[str, Any]],
-    ) -> None:
-        for row in rows:
-            if not any(
-                term in str(row.get(field, "")).casefold()
-                for field in ("Descriptions", "ONU ID", "Info")
-            ):
-                continue
-            dedupe_key = (str(row.get("ONU ID", "")), str(row.get("_optical_href", "")))
-            if dedupe_key in seen_keys:
-                continue
-            seen_keys.add(dedupe_key)
-
-            optical_href = row.get("_optical_href")
-            config_href = row.get("_config_href")
-            reboot_href = row.get("_reboot_href")
-            ponid, onuid = _parse_pon_and_onu_from_href(optical_href or config_href or reboot_href)
-            desc = str(row.get("Descriptions", "") or row.get("ONU ID", ""))
-
-            out.append(
-                {
-                    "olt_short": entry.short_name,
-                    "olt_origin": client.origin,
-                    "display_name": f"{desc} ({entry.short_name})",
-                    "description": desc,
-                    "pon_port": port["label"],
-                    "ponid": ponid,
-                    "onuid": onuid,
-                    "onu_id": str(row.get("ONU ID", "")),
-                    "status": str(row.get("Status", "")),
-                    "optical_href": optical_href,
-                    "config_href": config_href,
-                    "reboot_href": reboot_href,
-                    "can_reboot": bool(reboot_href),
-                }
-            )
-
-    def search_onus(self, query: str) -> dict[str, Any]:
+    def search_onus(
+        self,
+        query: str,
+        *,
+        olt_filter: str | None = None,
+        include_rx: bool = True,
+    ) -> dict[str, Any]:
         cleaned_query = query.strip()
         if not cleaned_query:
             raise ValueError("Search query cannot be empty.")
 
+        ordered_groups: list[dict[str, Any]] = []
         all_matches: list[dict[str, Any]] = []
         warnings_list: list[str] = []
         connected_olts: list[str] = []
 
-        for key in self._order:
+        target_keys = list(self._order)
+        if olt_filter and olt_filter.strip() and olt_filter.strip().lower() != "all":
+            wanted = olt_filter.strip()
+            target_keys = [k for k in self._order if k == wanted]
+            if not target_keys:
+                raise KeyError(f"Unknown OLT '{wanted}'.")
+
+        for key in target_keys:
             entry = self._entries[key]
+            # Try reconnecting once if previously marked offline
+            if not entry.connected or entry.client is None:
+                self._connect_entry(entry)
             if not entry.connected or entry.client is None:
                 warnings_list.append(
                     f"OLT {entry.short_name} is offline — skipped ({entry.error or 'not connected'})."
@@ -456,11 +787,12 @@ class OltSessionManager:
 
             connected_olts.append(entry.short_name)
             try:
-                matches, olt_warnings = self._scan_entry(entry, cleaned_query)
+                matches, olt_warnings = self._scan_entry(entry, cleaned_query, include_rx=include_rx)
             except SessionExpiredError:
                 try:
+                    logger.info("Re-authenticating OLT %s and retrying search...", entry.short_name)
                     self._ensure_client(entry, force_reconnect=True)
-                    matches, olt_warnings = self._scan_entry(entry, cleaned_query)
+                    matches, olt_warnings = self._scan_entry(entry, cleaned_query, include_rx=include_rx)
                 except Exception as exc:
                     warnings_list.append(f"OLT {entry.short_name} failed after re-login: {exc}")
                     continue
@@ -468,18 +800,108 @@ class OltSessionManager:
                 warnings_list.append(f"OLT {entry.short_name} scan error: {exc}")
                 continue
 
+            ordered_groups.append(
+                {
+                    "olt_short": entry.short_name,
+                    "matches": matches,
+                    "count": len(matches),
+                }
+            )
             all_matches.extend(matches)
             warnings_list.extend(olt_warnings)
 
         if not connected_olts:
-            raise ConnectionError("All configured OLTs are offline. Tap Retry/Reconnect and try again.")
+            raise ConnectionError("Selected OLT(s) are offline. Tap Reconnect and try again.")
 
         return {
-            "query": cleaned_query,
+            "query": cleaned_query.lower(),
             "connected_olts": connected_olts,
+            "groups": ordered_groups,
             "matches": all_matches,
             "warnings": warnings_list,
         }
+
+    def get_port_onus(
+        self, olt_short: str, ponid: int, *, include_rx: bool = True
+    ) -> dict[str, Any]:
+        """Browse ALL ONUs on a single OLT + PON port (Home page view without search)."""
+        entry = self._get_entry_or_raise(olt_short)
+
+        def fetch_once() -> dict[str, Any]:
+            with entry.lock:
+                client, initial, ports = self._load_authlist_page(entry)
+                selected_port = next(
+                    (
+                        p
+                        for p in ports
+                        if str(p["value"]) == str(ponid)
+                        or re.search(rf"\bpon\s*{ponid}\b", p["label"], re.I)
+                    ),
+                    {"value": str(ponid), "label": f"PON{ponid}"},
+                )
+                try:
+                    resp = olt_v6.fetch_port_page(
+                        client.session, client.list_url, initial, "", selected_port
+                    )
+                except RequestException as exc:
+                    raise UpstreamOltError(
+                        f"OLT {entry.short_name} {selected_port['label']} request failed: {exc}"
+                    ) from exc
+
+                if _is_session_lost_html(resp.text):
+                    raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
+
+                raw_rows = olt_v6.parse_onu_rows(resp.text)
+                onu_count_text = _extract_onu_count_from_page(resp.text)
+
+            # Filter strictly to selected PON port in case OLT returned unfiltered rows
+            items: list[dict[str, Any]] = []
+            seen: set[tuple[str, str]] = set()
+            for row in raw_rows:
+                item = self._row_to_item(entry, client, row, selected_port["label"])
+                if item["ponid"] and str(item["ponid"]) != str(ponid):
+                    continue
+                dedupe_key = (item["onu_id"], str(item["optical_href"] or ""))
+                if dedupe_key in seen:
+                    continue
+                seen.add(dedupe_key)
+                items.append(item)
+
+            if include_rx and items:
+                self._fetch_rx_for_items(client, items, max_items=128)
+
+            online_count = sum(1 for it in items if it["status"].strip().lower() == "online")
+            total_count = len(items)
+            if not onu_count_text:
+                onu_count_text = f"{online_count}/{total_count}"
+
+            return {
+                "olt_short": entry.short_name,
+                "olt_origin": client.origin,
+                "ponid": ponid,
+                "pon_port": selected_port["label"],
+                "total_ports": len(ports),
+                "ports": [
+                    {
+                        "value": int(re.search(r"(\d+)", p["label"]).group(1))
+                        if re.search(r"(\d+)", p["label"])
+                        else idx + 1,
+                        "label": p["label"],
+                    }
+                    for idx, p in enumerate(ports)
+                ],
+                "onu_count": onu_count_text,
+                "online_count": online_count,
+                "total_count": total_count,
+                "onus": items,
+            }
+
+        try:
+            return fetch_once()
+        except SessionExpiredError:
+            logger.info("Re-authenticating OLT %s and retrying port %d...", entry.short_name, ponid)
+            self._ensure_client(entry, force_reconnect=True)
+            return fetch_once()
 
     def get_onu_details(
         self,
@@ -511,6 +933,8 @@ class OltSessionManager:
             client = self._ensure_client(entry)
             notes: list[str] = []
             optical_map: dict[str, str] = {}
+            wan_entries: list[dict[str, str]] = []
+            wifi_entries_raw: list[dict[str, str]] = []
 
             try:
                 with entry.lock:
@@ -519,7 +943,7 @@ class OltSessionManager:
                         opt_resp = olt_v6.request_page(
                             client.session, "GET", optical_url, headers={"Referer": client.list_url}
                         )
-                        if olt_v6.is_login_page(opt_resp.text):
+                        if _is_session_lost_html(opt_resp.text):
                             raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
                         optical_map = olt_v6.parse_optical_table(opt_resp.text)
                         if not optical_map:
@@ -527,18 +951,49 @@ class OltSessionManager:
                     else:
                         notes.append("Optical Info link was not provided.")
 
-                    wan_entries: list[dict[str, str]] = []
-                    wifi_entries: list[dict[str, str]] = []
                     if safe_config:
-                        try:
-                            wan_entries, wifi_entries, config_notes = olt_v6.fetch_config_wan_wifi(
-                                client, safe_config, debug=False
-                            )
-                            notes.extend(config_notes)
-                        except RuntimeError as exc:
-                            if "session expired" in str(exc).lower():
-                                raise SessionExpiredError(str(exc)) from exc
-                            notes.append(str(exc))
+                        config_url = urljoin(client.list_url, safe_config)
+                        cfg_resp = olt_v6.request_page(
+                            client.session, "GET", config_url, headers={"Referer": client.list_url}
+                        )
+                        if _is_session_lost_html(cfg_resp.text):
+                            raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
+
+                        # --- WAN ---
+                        wan_url = olt_v6.find_tab_url(cfg_resp.text, cfg_resp.url, "WAN")
+                        if wan_url:
+                            try:
+                                wan_resp = olt_v6.request_page(
+                                    client.session, "GET", wan_url, headers={"Referer": cfg_resp.url}
+                                )
+                                if _is_session_lost_html(wan_resp.text):
+                                    raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
+                                wan_entries = olt_v6.parse_wan_table(wan_resp.text)
+                                if not wan_entries:
+                                    notes.append("No WAN Connect entries found.")
+                            except RequestException:
+                                notes.append("Could not read WAN tab.")
+                        else:
+                            notes.append("WAN tab link not found.")
+
+                        # --- WIFI (read-only, clean 5GHz / 2.4GHz band selection) ---
+                        wifi_url = olt_v6.find_tab_url(cfg_resp.text, cfg_resp.url, "WIFI")
+                        if wifi_url:
+                            try:
+                                wifi_resp = olt_v6.request_page(
+                                    client.session, "GET", wifi_url, headers={"Referer": cfg_resp.url}
+                                )
+                                if _is_session_lost_html(wifi_resp.text):
+                                    raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
+                                wifi_entries_raw, wifi_note = _fetch_all_wifi_ssids_readonly(
+                                    client.session, wifi_resp.url, wifi_resp.text
+                                )
+                                if wifi_note:
+                                    notes.append(wifi_note)
+                            except RequestException:
+                                notes.append("Could not read Wi-Fi tab.")
+                        else:
+                            notes.append("Wi-Fi tab link not found.")
                     else:
                         notes.append("Config link was not provided.")
             except RequestException as exc:
@@ -549,13 +1004,18 @@ class OltSessionManager:
             )
             rx_dbm = parse_rx_dbm(rx_text)
             clean_desc = (description or onu_id or "ONU").strip()
+            wifi_clean = _select_and_label_wifi_ssids(wifi_entries_raw)
+
+            # Fix PON label from ONU ID if needed
+            pon_from_id, _ = _extract_pon_and_onu_from_onu_id(onu_id or "")
+            resolved_pon = f"PON{pon_from_id}" if pon_from_id else (pon_port or "")
 
             return {
                 "display_name": f"{clean_desc} ({entry.short_name})",
                 "description": clean_desc,
                 "olt_origin": client.origin,
                 "olt_short": entry.short_name,
-                "pon_port": pon_port or "",
+                "pon_port": resolved_pon,
                 "onu_id": onu_id or "",
                 "status": status or "Unknown",
                 "rx_optical_level": rx_text,
@@ -571,14 +1031,7 @@ class OltSessionManager:
                     }
                     for i, w in enumerate(wan_entries, start=1)
                 ],
-                "wifi": [
-                    {
-                        "ssid": str(wifi.get("SSID") or ""),
-                        "name": str(wifi.get("Name") or ""),
-                        "shared_key": str(wifi.get("Shared Key") or ""),
-                    }
-                    for wifi in wifi_entries
-                ],
+                "wifi": wifi_clean,
                 "can_reboot": bool(safe_reboot),
                 "reboot_href": safe_reboot,
                 "warnings": notes,
@@ -591,7 +1044,6 @@ class OltSessionManager:
             return fetch_once()
 
     def get_onu_details_by_ids(self, olt_short: str, ponid: int, onuid: int) -> dict[str, Any]:
-        """Convenience lookup using numeric (olt_short, ponid, onuid)."""
         entry = self._get_entry_or_raise(olt_short)
         client = self._ensure_client(entry)
 
@@ -612,7 +1064,7 @@ class OltSessionManager:
                     params={"ponid": str(ponid)},
                     headers={"Referer": client.list_url},
                 )
-                if not olt_v6.is_login_page(resp.text):
+                if not _is_session_lost_html(resp.text):
                     rows = olt_v6.parse_onu_rows(resp.text)
                     for row in rows:
                         row_pon, row_onu = _parse_pon_and_onu_from_href(
@@ -652,7 +1104,7 @@ class OltSessionManager:
                     resp = olt_v6.request_page(
                         client.session, "GET", reboot_url, headers={"Referer": client.list_url}
                     )
-                    if olt_v6.is_login_page(resp.text):
+                    if _is_session_lost_html(resp.text):
                         raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
                     alert_match = re.search(r"""alert\s*\(\s*['"]([^'"]+)['"]\s*\)""", resp.text, re.I)
                     alert_text = alert_match.group(1) if alert_match else None
