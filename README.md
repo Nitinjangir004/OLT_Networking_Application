@@ -51,20 +51,20 @@ application/
      ```env
      NGROK_ENABLED=true
      NGROK_AUTHTOKEN=<your token from https://dashboard.ngrok.com>
-     # Optional static domain so the URL stays the same across restarts:
-     NGROK_DOMAIN=
+     NGROK_DOMAIN=hadlee-gallooned-miley.ngrok-free.app
      ```
-   - When the backend starts, it prints: `Ingress established at: https://...`
-   - Paste that `https://...` URL into the mobile app's **Server URL** field (works over mobile data too, and avoids Android cleartext HTTP restrictions!).
+   - When the backend starts, it prints: `Ingress established at: https://hadlee-gallooned-miley.ngrok-free.app`
+   - That URL is already pre-filled as the default **Server URL** in the mobile app (and stays editable).
    - Keep `APP_ADMIN_PASS` strong when exposing via ngrok.
 7. Start the production API server:
+   - Double-click `backend\start_prod.bat`, or run:
    ```powershell
-   .\backend\start_prod.ps1
+   .\backend\start_prod.bat
    ```
    *(Or run `py .\backend\main.py` directly.)*
 8. Check liveness:
    ```powershell
-   Invoke-RestMethod http://127.0.0.1:8000/api/health
+   Invoke-RestMethod https://hadlee-gallooned-miley.ngrok-free.app/api/health
    ```
 
 ## 2. Mobile App Setup

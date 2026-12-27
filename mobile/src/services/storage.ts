@@ -49,7 +49,7 @@ async function deleteItem(key: string): Promise<void> {
   await SecureStore.deleteItemAsync(key);
 }
 
-export const DEFAULT_SERVER_URL = "";
+export const DEFAULT_SERVER_URL = "https://hadlee-gallooned-miley.ngrok-free.app";
 
 export async function saveServerUrl(url: string): Promise<string> {
   const cleaned = url.trim().replace(/\/+$/, "");

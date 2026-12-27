@@ -94,8 +94,11 @@ export function SettingsScreen({
           <TextInput
             value={urlInput}
             onChangeText={setUrlInput}
+            placeholder="https://hadlee-gallooned-miley.ngrok-free.app"
+            placeholderTextColor={theme.textMuted}
             autoCapitalize="none"
             autoCorrect={false}
+            spellCheck={false}
             keyboardType="url"
             style={[
               styles.input,

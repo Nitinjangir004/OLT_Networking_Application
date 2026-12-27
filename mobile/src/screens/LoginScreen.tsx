@@ -85,7 +85,7 @@ export function LoginScreen({ initialServerUrl, initialUsername, theme, onLoginS
             <TextInput
               value={serverUrl}
               onChangeText={setServerUrl}
-              placeholder="http://192.168.8.10:8000"
+              placeholder="https://hadlee-gallooned-miley.ngrok-free.app"
               placeholderTextColor={theme.textMuted}
               autoCapitalize="none"
               autoCorrect={false}
