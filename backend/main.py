@@ -37,8 +37,22 @@ from olt_service import OltSessionManager, UpstreamOltError
 APP_ENV = os.getenv("APP_ENV", "production").strip().lower()
 ENABLE_DOCS = os.getenv("ENABLE_DOCS", "false").strip().lower() in {"1", "true", "yes"}
 NGROK_ENABLED = os.getenv("NGROK_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
-NGROK_DOMAIN = os.getenv("NGROK_DOMAIN", "").strip() or None
 PORT = int(os.getenv("PORT", "8000"))
+
+
+def _normalize_ngrok_domain(raw: str) -> str | None:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if "://" in cleaned:
+        from urllib.parse import urlsplit
+
+        cleaned = urlsplit(cleaned).netloc
+    cleaned = cleaned.split("/", 1)[0].strip()
+    return cleaned or None
+
+
+NGROK_DOMAIN = _normalize_ngrok_domain(os.getenv("NGROK_DOMAIN", ""))
 
 olt_manager = OltSessionManager()
 
