@@ -1,17 +1,21 @@
 import React from "react";
 import { StyleSheet, Text, TouchableOpacity, View } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
 import { getSignalHealth, type AppTheme } from "../theme";
 import type { OnuMatch } from "../types";
 
 interface Props {
   items: OnuMatch[];
   theme: AppTheme;
+  showRx: boolean;
   onPressOnu: (item: OnuMatch) => void;
-  onPressNotes: (item: OnuMatch) => void;
   maxVisible?: number;
   onShowMore?: () => void;
   emptyText?: string;
+}
+
+export function formatShortOnuId(onuId: string, shortId?: string): string {
+  if (shortId) return shortId;
+  return (onuId || "").replace(/^GPON\s*\d+\//i, "").trim();
 }
 
 function formatShortRx(rxText: string | undefined, rxDbm: number | null): string {
@@ -25,8 +29,8 @@ function formatShortRx(rxText: string | undefined, rxDbm: number | null): string
 export function OnuTable({
   items,
   theme,
+  showRx,
   onPressOnu,
-  onPressNotes,
   maxVisible,
   onShowMore,
   emptyText = "No ONUs found.",
@@ -36,12 +40,20 @@ export function OnuTable({
 
   return (
     <View style={[styles.wrapper, { backgroundColor: theme.surface, borderColor: theme.border }]}>
-      {/* Table Header matching hand-drawn diagram: ONUID | Status | Description | RX Level */}
-      <View style={[styles.headerRow, { backgroundColor: theme.surfaceAlt, borderBottomColor: theme.border }]}>
-        <Text style={[styles.th, styles.colId, { color: theme.textMuted }]}>ONU ID</Text>
+      <View
+        style={[
+          styles.headerRow,
+          { backgroundColor: theme.surfaceAlt, borderBottomColor: theme.border },
+        ]}
+      >
+        <Text style={[styles.th, styles.colId, { color: theme.textMuted }]}>ID</Text>
         <Text style={[styles.th, styles.colStatus, { color: theme.textMuted }]}>Status</Text>
         <Text style={[styles.th, styles.colDesc, { color: theme.textMuted }]}>Description</Text>
-        <Text style={[styles.th, styles.colRx, { color: theme.textMuted, textAlign: "right" }]}>RX</Text>
+        {showRx && (
+          <Text style={[styles.th, styles.colRx, { color: theme.textMuted, textAlign: "right" }]}>
+            RX
+          </Text>
+        )}
       </View>
 
       {visible.length === 0 ? (
@@ -54,82 +66,42 @@ export function OnuTable({
           const statusColor = isOnline ? theme.success : theme.danger;
           const health = getSignalHealth(item.rx_dbm, theme);
           const isLast = idx === visible.length - 1 && remaining === 0;
-          const noteCount = item.note_count || 0;
 
           return (
-            <View
+            <TouchableOpacity
               key={`${item.olt_short}-${item.onu_id}-${idx}`}
+              onPress={() => onPressOnu(item)}
+              activeOpacity={0.7}
               style={[
-                styles.rowContainer,
+                styles.dataRow,
                 !isLast && { borderBottomWidth: 1, borderBottomColor: theme.border },
               ]}
             >
-              <TouchableOpacity
-                onPress={() => onPressOnu(item)}
-                activeOpacity={0.7}
-                style={styles.dataRow}
-              >
-                <Text style={[styles.cell, styles.colId, { color: theme.text, fontWeight: "700" }]}>
-                  {item.onu_id}
-                </Text>
-                <Text style={[styles.cell, styles.colStatus, { color: statusColor, fontWeight: "700" }]}>
-                  {item.status || "?"}
-                </Text>
-                <Text style={[styles.cell, styles.colDesc, { color: theme.text }]}>
-                  {item.description}
-                </Text>
+              <Text style={[styles.cell, styles.colId, { color: theme.text, fontWeight: "600" }]}>
+                {formatShortOnuId(item.onu_id, item.short_id)}
+              </Text>
+              <Text style={[styles.cell, styles.colStatus, { color: statusColor, fontWeight: "700" }]}>
+                {item.status || "?"}
+              </Text>
+              <Text style={[styles.cell, styles.colDesc, { color: theme.text, fontWeight: "800" }]}>
+                {item.description}
+              </Text>
+              {showRx && (
                 <Text
                   style={[
                     styles.cell,
                     styles.colRx,
-                    { color: item.rx_dbm !== null ? health.color : theme.textMuted, fontWeight: "700", textAlign: "right" },
+                    {
+                      color: item.rx_dbm !== null ? health.color : theme.textMuted,
+                      fontWeight: "700",
+                      textAlign: "right",
+                    },
                   ]}
                 >
                   {formatShortRx(item.rx_optical_level, item.rx_dbm)}
                 </Text>
-              </TouchableOpacity>
-
-              <View style={styles.rowActions}>
-                <TouchableOpacity
-                  onPress={() => onPressNotes(item)}
-                  style={[
-                    styles.actionChip,
-                    {
-                      backgroundColor: noteCount > 0 ? theme.warningBg : theme.surfaceAlt,
-                      borderColor: noteCount > 0 ? theme.warning : theme.border,
-                    },
-                  ]}
-                >
-                  <Ionicons
-                    name={noteCount > 0 ? "document-text" : "document-text-outline"}
-                    size={13}
-                    color={noteCount > 0 ? theme.warning : theme.textMuted}
-                  />
-                  <Text
-                    style={{
-                      fontSize: 11,
-                      fontWeight: "700",
-                      color: noteCount > 0 ? theme.warning : theme.textMuted,
-                    }}
-                  >
-                    {noteCount > 0 ? `Notes (${noteCount})` : "Add Note"}
-                  </Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  onPress={() => onPressOnu(item)}
-                  style={[
-                    styles.actionChip,
-                    { backgroundColor: theme.surfaceAlt, borderColor: theme.border },
-                  ]}
-                >
-                  <Text style={{ fontSize: 11, fontWeight: "700", color: theme.primary }}>
-                    Details
-                  </Text>
-                  <Ionicons name="chevron-forward" size={13} color={theme.primary} />
-                </TouchableOpacity>
-              </View>
-            </View>
+              )}
+            </TouchableOpacity>
           );
         })
       )}
@@ -168,22 +140,19 @@ const styles = StyleSheet.create({
     textTransform: "uppercase",
     letterSpacing: 0.3,
   },
-  rowContainer: {
-    paddingHorizontal: 10,
-    paddingVertical: 9,
-    gap: 6,
-  },
   dataRow: {
     flexDirection: "row",
-    alignItems: "flex-start",
+    alignItems: "center",
+    paddingHorizontal: 10,
+    paddingVertical: 11,
     gap: 6,
   },
   cell: {
-    fontSize: 12,
-    lineHeight: 16,
+    fontSize: 13,
+    lineHeight: 17,
   },
   colId: {
-    width: "24%",
+    width: "14%",
   },
   colStatus: {
     width: "16%",
@@ -192,21 +161,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   colRx: {
-    width: "16%",
-  },
-  rowActions: {
-    flexDirection: "row",
-    justifyContent: "flex-end",
-    gap: 8,
-  },
-  actionChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
-    borderWidth: 1,
+    width: "17%",
   },
   emptyBox: {
     padding: 18,

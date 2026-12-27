@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, BackHandler, View } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
@@ -7,7 +7,7 @@ import { ErrorBoundary } from "./src/components/ErrorBoundary";
 import { LoginScreen } from "./src/screens/LoginScreen";
 import { NotesScreen } from "./src/screens/NotesScreen";
 import { OnuDetailsScreen } from "./src/screens/OnuDetailsScreen";
-import { SearchScreen } from "./src/screens/SearchScreen";
+import { SearchScreen, type SearchScreenHandle } from "./src/screens/SearchScreen";
 import { SettingsScreen } from "./src/screens/SettingsScreen";
 import { logout, setCachedBaseUrl, setUnauthorizedHandler } from "./src/services/api";
 import {
@@ -21,41 +21,42 @@ import {
 import { getTheme } from "./src/theme";
 import type { OnuMatch, ThemeMode } from "./src/types";
 
-type Screen =
-  | { name: "login" }
-  | { name: "search" }
+type OverlayScreen =
+  | null
   | { name: "details"; match: OnuMatch }
   | { name: "notes" }
   | { name: "settings" };
 
 export default function App() {
   const [booting, setBooting] = useState(true);
+  const [isLoggedIn, setIsLoggedIn] = useState(false);
   const [serverUrl, setServerUrl] = useState(DEFAULT_SERVER_URL);
   const [username, setUsername] = useState("");
   const [themeMode, setThemeMode] = useState<ThemeMode>("light");
-  const [stack, setStack] = useState<Screen[]>([{ name: "login" }]);
+  const [overlayStack, setOverlayStack] = useState<Exclude<OverlayScreen, null>[]>([]);
   const [statusRefreshKey, setStatusRefreshKey] = useState(0);
 
+  const searchRef = useRef<SearchScreenHandle>(null);
   const theme = getTheme(themeMode);
-  const currentScreen = stack[stack.length - 1] ?? { name: "login" };
+  const topOverlay = overlayStack[overlayStack.length - 1] ?? null;
 
-  const navigate = useCallback((next: Screen) => {
-    setStack((prev) => [...prev, next]);
-  }, []);
-
-  const resetTo = useCallback((next: Screen) => {
-    setStack([next]);
+  const pushOverlay = useCallback((next: Exclude<OverlayScreen, null>) => {
+    setOverlayStack((prev) => [...prev, next]);
   }, []);
 
   const goBack = useCallback((): boolean => {
-    if (stack.length > 1) {
-      setStack((prev) => prev.slice(0, -1));
+    if (!isLoggedIn) return false;
+    if (overlayStack.length > 0) {
+      setOverlayStack((prev) => prev.slice(0, -1));
+      return true;
+    }
+    // If inside search results, return to cached Home Port View without re-fetching
+    if (searchRef.current?.handleBackFromSearch()) {
       return true;
     }
     return false;
-  }, [stack.length]);
+  }, [isLoggedIn, overlayStack.length]);
 
-  // Handle Android hardware / gesture back button inside the app
   useEffect(() => {
     const sub = BackHandler.addEventListener("hardwareBackPress", () => {
       return goBack();
@@ -70,7 +71,8 @@ export default function App() {
         text1: "Session expired",
         text2: "Please sign in again.",
       });
-      resetTo({ name: "login" });
+      setOverlayStack([]);
+      setIsLoggedIn(false);
     });
 
     (async () => {
@@ -84,18 +86,22 @@ export default function App() {
       setCachedBaseUrl(url);
       setUsername(user);
       setThemeMode(mode);
-      resetTo(token ? { name: "search" } : { name: "login" });
+      if (token) {
+        setIsLoggedIn(true);
+        setStatusRefreshKey((k) => k + 1);
+      }
       setBooting(false);
     })();
 
     return () => setUnauthorizedHandler(null);
-  }, [resetTo]);
+  }, []);
 
   async function handleLogout() {
     await logout();
     await clearToken();
     Toast.show({ type: "info", text1: "Logged out" });
-    resetTo({ name: "login" });
+    setOverlayStack([]);
+    setIsLoggedIn(false);
   }
 
   return (
@@ -107,7 +113,7 @@ export default function App() {
             <View style={{ flex: 1, justifyContent: "center", alignItems: "center" }}>
               <ActivityIndicator size="large" color={theme.primary} />
             </View>
-          ) : currentScreen.name === "login" ? (
+          ) : !isLoggedIn ? (
             <LoginScreen
               initialServerUrl={serverUrl}
               initialUsername={username}
@@ -115,39 +121,55 @@ export default function App() {
               onLoginSuccess={(savedUrl, loggedUser) => {
                 setServerUrl(savedUrl);
                 setUsername(loggedUser);
-                setStatusRefreshKey((k) => k + 1);
-                resetTo({ name: "search" });
-              }}
-            />
-          ) : currentScreen.name === "details" ? (
-            <OnuDetailsScreen
-              match={currentScreen.match}
-              theme={theme}
-              onBack={goBack}
-            />
-          ) : currentScreen.name === "notes" ? (
-            <NotesScreen theme={theme} onBack={goBack} />
-          ) : currentScreen.name === "settings" ? (
-            <SettingsScreen
-              serverUrl={serverUrl}
-              username={username}
-              theme={theme}
-              onServerUrlSaved={(newUrl) => {
-                setServerUrl(newUrl);
+                setOverlayStack([]);
+                setIsLoggedIn(true);
                 setStatusRefreshKey((k) => k + 1);
               }}
-              onThemeChanged={setThemeMode}
-              onLogout={handleLogout}
-              onBack={goBack}
             />
           ) : (
-            <SearchScreen
-              theme={theme}
-              statusRefreshKey={statusRefreshKey}
-              onSelectOnu={(match) => navigate({ name: "details", match })}
-              onOpenSettings={() => navigate({ name: "settings" })}
-              onOpenNotes={() => navigate({ name: "notes" })}
-            />
+            <View style={{ flex: 1 }}>
+              {/* Keep SearchScreen mounted so Back NEVER loses state or re-fetches API! */}
+              <View style={{ flex: 1, display: topOverlay ? "none" : "flex" }}>
+                <SearchScreen
+                  ref={searchRef}
+                  theme={theme}
+                  statusRefreshKey={statusRefreshKey}
+                  onSelectOnu={(match) => pushOverlay({ name: "details", match })}
+                  onOpenSettings={() => pushOverlay({ name: "settings" })}
+                  onOpenNotes={() => pushOverlay({ name: "notes" })}
+                />
+              </View>
+
+              {topOverlay?.name === "details" && (
+                <OnuDetailsScreen
+                  match={topOverlay.match}
+                  theme={theme}
+                  onBack={goBack}
+                  onActionCompleted={(oltShort, ponPort) =>
+                    searchRef.current?.invalidateAfterAction(oltShort, ponPort)
+                  }
+                />
+              )}
+
+              {topOverlay?.name === "notes" && (
+                <NotesScreen theme={theme} onBack={goBack} />
+              )}
+
+              {topOverlay?.name === "settings" && (
+                <SettingsScreen
+                  serverUrl={serverUrl}
+                  username={username}
+                  theme={theme}
+                  onServerUrlSaved={(newUrl) => {
+                    setServerUrl(newUrl);
+                    setStatusRefreshKey((k) => k + 1);
+                  }}
+                  onThemeChanged={setThemeMode}
+                  onLogout={handleLogout}
+                  onBack={goBack}
+                />
+              )}
+            </View>
           )}
           <Toast topOffset={54} />
         </SafeAreaView>

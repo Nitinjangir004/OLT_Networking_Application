@@ -3,11 +3,13 @@ import type {
   LoginResponse,
   NotesListResponse,
   OltsStatusResponse,
+  OnuActionResponse,
+  OnuActionType,
   OnuDetails,
   OnuMatch,
   OnuNote,
   PortOnusResponse,
-  RebootResponse,
+  RxBatchResponse,
   SearchResponse,
 } from "../types";
 import { clearToken, loadServerUrl, loadToken } from "./storage";
@@ -31,7 +33,7 @@ export function setCachedBaseUrl(url: string): void {
 }
 
 const api = axios.create({
-  timeout: 60000, // Allows full port browse / 16-port scan + RX lookups + failover
+  timeout: 45000,
   headers: {
     "Content-Type": "application/json",
     "ngrok-skip-browser-warning": "true",
@@ -41,7 +43,7 @@ const api = axios.create({
 api.interceptors.request.use(async (config) => {
   const baseUrl = cachedBaseUrl || (await loadServerUrl());
   if (!baseUrl) {
-    throw new Error("Server URL is not configured. Please enter the backend URL on the Login screen.");
+    throw new Error("Server URL is not configured. Tap the 3 dots on Login to set it.");
   }
   cachedBaseUrl = baseUrl;
   config.baseURL = baseUrl;
@@ -131,7 +133,7 @@ export async function reconnectOlts(): Promise<OltsStatusResponse> {
 export async function getPortOnus(
   oltShort: string,
   ponid: number,
-  includeRx = true
+  includeRx = false
 ): Promise<PortOnusResponse> {
   const { data } = await api.get<PortOnusResponse>(
     `/api/olts/${encodeURIComponent(oltShort)}/ports/${ponid}/onus`,
@@ -143,11 +145,22 @@ export async function getPortOnus(
 export async function searchOnus(
   query: string,
   olt: "all" | string = "all",
-  includeRx = true
+  includeRx = false
 ): Promise<SearchResponse> {
   const normalized = query.trim().toLowerCase();
   const { data } = await api.get<SearchResponse>("/api/onus/search", {
     params: { q: normalized, olt, include_rx: includeRx },
+  });
+  return data;
+}
+
+export async function fetchRxBatch(
+  oltShort: string,
+  items: { key: string; optical_href: string }[]
+): Promise<RxBatchResponse> {
+  const { data } = await api.post<RxBatchResponse>("/api/onus/rx", {
+    olt_short: oltShort,
+    items,
   });
   return data;
 }
@@ -158,6 +171,9 @@ export async function getOnuDetails(match: OnuMatch): Promise<OnuDetails> {
     optical_href: match.optical_href,
     config_href: match.config_href,
     reboot_href: match.reboot_href,
+    deactivate_href: match.deactivate_href ?? null,
+    activate_href: match.activate_href ?? null,
+    delete_href: match.delete_href ?? null,
     description: match.description,
     pon_port: match.pon_port,
     onu_id: match.onu_id,
@@ -166,10 +182,15 @@ export async function getOnuDetails(match: OnuMatch): Promise<OnuDetails> {
   return data;
 }
 
-export async function rebootOnu(oltShort: string, rebootHref: string): Promise<RebootResponse> {
-  const { data } = await api.post<RebootResponse>("/api/onus/reboot", {
+export async function executeOnuAction(
+  oltShort: string,
+  action: OnuActionType,
+  actionHref: string
+): Promise<OnuActionResponse> {
+  const { data } = await api.post<OnuActionResponse>("/api/onus/action", {
     olt_short: oltShort,
-    reboot_href: rebootHref,
+    action,
+    action_href: actionHref,
     confirm: true,
   });
   return data;

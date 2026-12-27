@@ -1,12 +1,12 @@
 import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
-import type { ThemeMode } from "../types";
+import type { OnuMatch, ThemeMode } from "../types";
 
 const KEYS = {
   serverUrl: "syrotech_server_url",
   token: "syrotech_auth_token",
   username: "syrotech_username",
-  recentSearches: "syrotech_recent_searches",
+  recentOnus: "syrotech_recent_onus",
   themeMode: "syrotech_theme_mode",
 };
 
@@ -81,23 +81,32 @@ export async function loadUsername(): Promise<string> {
   return (await getItem(KEYS.username)) || "";
 }
 
-export async function loadRecentSearches(): Promise<string[]> {
-  const raw = await getItem(KEYS.recentSearches);
+export async function loadRecentOnus(): Promise<OnuMatch[]> {
+  const raw = await getItem(KEYS.recentOnus);
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string") : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((x) => x && typeof x.description === "string" && typeof x.olt_short === "string")
+      : [];
   } catch {
     return [];
   }
 }
 
-export async function addRecentSearch(query: string): Promise<string[]> {
-  const trimmed = query.trim();
-  if (!trimmed) return loadRecentSearches();
-  const current = await loadRecentSearches();
-  const next = [trimmed, ...current.filter((q) => q.toLowerCase() !== trimmed.toLowerCase())].slice(0, 6);
-  await setItem(KEYS.recentSearches, JSON.stringify(next));
+export async function addRecentOnu(onu: OnuMatch): Promise<OnuMatch[]> {
+  const current = await loadRecentOnus();
+  const key = `${onu.olt_short}:${onu.onu_id}`.toLowerCase();
+  const next = [
+    onu,
+    ...current.filter((item) => `${item.olt_short}:${item.onu_id}`.toLowerCase() !== key),
+  ].slice(0, 6);
+  try {
+    await setItem(KEYS.recentOnus, JSON.stringify(next));
+  } catch {
+    // If SecureStore hits size limit, trim to 4 items
+    await setItem(KEYS.recentOnus, JSON.stringify(next.slice(0, 4)));
+  }
   return next;
 }
 

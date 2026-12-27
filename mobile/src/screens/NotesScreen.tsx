@@ -3,7 +3,10 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -235,7 +238,11 @@ export function NotesScreen({ theme, onBack }: Props) {
 
       {/* Create Note Modal */}
       <Modal visible={createVisible} transparent animationType="fade" onRequestClose={() => setCreateVisible(false)}>
-        <View style={styles.backdrop}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === "ios" ? "padding" : "height"}
+          style={styles.backdrop}
+        >
+          <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: "center" }} keyboardShouldPersistTaps="handled">
           <View style={[styles.dialog, { backgroundColor: theme.surface, borderColor: theme.border }]}>
             <Text style={[styles.dialogTitle, { color: theme.text }]}>Add ONU Note</Text>
 
@@ -299,12 +306,16 @@ export function NotesScreen({ theme, onBack }: Props) {
               </TouchableOpacity>
             </View>
           </View>
-        </View>
+          </ScrollView>
+        </KeyboardAvoidingView>
       </Modal>
 
       {/* Edit Note Modal */}
       <Modal visible={!!editingNote} transparent animationType="fade" onRequestClose={() => setEditingNote(null)}>
-        <View style={styles.backdrop}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === "ios" ? "padding" : "height"}
+          style={styles.backdrop}
+        >
           <View style={[styles.dialog, { backgroundColor: theme.surface, borderColor: theme.border }]}>
             <Text style={[styles.dialogTitle, { color: theme.text }]}>
               Edit Note — {editingNote?.onu_name} ({editingNote?.olt_short})
@@ -334,7 +345,7 @@ export function NotesScreen({ theme, onBack }: Props) {
               </TouchableOpacity>
             </View>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
     </View>
   );

@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   ScrollView,
   StyleSheet,
@@ -12,7 +13,7 @@ import {
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import Toast from "react-native-toast-message";
-import { extractApiError, login } from "../services/api";
+import { extractApiError, login, setCachedBaseUrl } from "../services/api";
 import { saveServerUrl, saveToken, saveUsername } from "../services/storage";
 import type { AppTheme } from "../theme";
 
@@ -25,17 +26,33 @@ interface Props {
 
 export function LoginScreen({ initialServerUrl, initialUsername, theme, onLoginSuccess }: Props) {
   const [serverUrl, setServerUrl] = useState(initialServerUrl);
+  const [urlModalVisible, setUrlModalVisible] = useState(false);
+  const [urlDraft, setUrlDraft] = useState(initialServerUrl);
+
   const [username, setUsername] = useState(initialUsername);
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  async function handleSaveServerUrl() {
+    const cleaned = urlDraft.trim().replace(/\/+$/, "");
+    if (!cleaned || !/^https?:\/\//i.test(cleaned)) {
+      Toast.show({ type: "error", text1: "Invalid URL", text2: "Must start with http:// or https://" });
+      return;
+    }
+    await saveServerUrl(cleaned);
+    setCachedBaseUrl(cleaned);
+    setServerUrl(cleaned);
+    setUrlModalVisible(false);
+    Toast.show({ type: "success", text1: "API URL updated" });
+  }
+
   async function handleSignIn() {
     setErrorMsg(null);
     const cleanedUrl = serverUrl.trim().replace(/\/+$/, "");
     if (!cleanedUrl || !/^https?:\/\//i.test(cleanedUrl)) {
-      setErrorMsg("Enter a valid Server URL starting with http:// or https://");
+      setErrorMsg("Set a valid API URL from the top-right ⋮ menu.");
       return;
     }
     if (!username.trim() || !password) {
@@ -63,41 +80,39 @@ export function LoginScreen({ initialServerUrl, initialUsername, theme, onLoginS
   return (
     <KeyboardAvoidingView
       style={{ flex: 1, backgroundColor: theme.bg }}
-      behavior={Platform.OS === "ios" ? "padding" : undefined}
+      behavior={Platform.OS === "ios" ? "padding" : "height"}
+      keyboardVerticalOffset={Platform.OS === "ios" ? 16 : 24}
     >
+      {/* Top-right 3-dot menu for Edit API URL */}
+      <View style={styles.topRow}>
+        <TouchableOpacity
+          onPress={() => {
+            setUrlDraft(serverUrl);
+            setUrlModalVisible(true);
+          }}
+          style={[styles.menuBtn, { backgroundColor: theme.surface, borderColor: theme.border }]}
+          accessibilityLabel="Edit API URL"
+        >
+          <Ionicons name="ellipsis-vertical" size={20} color={theme.text} />
+        </TouchableOpacity>
+      </View>
+
       <ScrollView
         contentContainerStyle={styles.scroll}
         keyboardShouldPersistTaps="handled"
+        automaticallyAdjustKeyboardInsets
       >
         <View style={styles.brand}>
           <View style={[styles.logoCircle, { backgroundColor: theme.primary }]}>
             <Ionicons name="hardware-chip-outline" size={32} color="#FFFFFF" />
           </View>
-          <Text style={[styles.title, { color: theme.text }]}>Syrotech OLT Manager</Text>
+          <Text style={[styles.title, { color: theme.text }]}>Syrotech-OLT</Text>
           <Text style={[styles.subtitle, { color: theme.textMuted }]}>
-            Local LAN ONU lookup, diagnostics & reboot
+            Sign in to continue
           </Text>
         </View>
 
         <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
-          <View style={styles.field}>
-            <Text style={[styles.label, { color: theme.textMuted }]}>Python API Server URL</Text>
-            <TextInput
-              value={serverUrl}
-              onChangeText={setServerUrl}
-              placeholder="https://hadlee-gallooned-miley.ngrok-free.app"
-              placeholderTextColor={theme.textMuted}
-              autoCapitalize="none"
-              autoCorrect={false}
-              spellCheck={false}
-              keyboardType="url"
-              style={[
-                styles.input,
-                { backgroundColor: theme.surfaceAlt, borderColor: theme.border, color: theme.text },
-              ]}
-            />
-          </View>
-
           <View style={styles.field}>
             <Text style={[styles.label, { color: theme.textMuted }]}>Username</Text>
             <TextInput
@@ -108,6 +123,7 @@ export function LoginScreen({ initialServerUrl, initialUsername, theme, onLoginS
               autoCapitalize="none"
               autoCorrect={false}
               spellCheck={false}
+              returnKeyType="next"
               style={[
                 styles.input,
                 { backgroundColor: theme.surfaceAlt, borderColor: theme.border, color: theme.text },
@@ -130,6 +146,7 @@ export function LoginScreen({ initialServerUrl, initialUsername, theme, onLoginS
                 placeholderTextColor={theme.textMuted}
                 secureTextEntry={!showPassword}
                 autoCapitalize="none"
+                autoCorrect={false}
                 style={[styles.passwordInput, { color: theme.text }]}
                 onSubmitEditing={handleSignIn}
               />
@@ -167,15 +184,75 @@ export function LoginScreen({ initialServerUrl, initialUsername, theme, onLoginS
           </TouchableOpacity>
         </View>
       </ScrollView>
+
+      {/* Edit API Server URL Modal */}
+      <Modal
+        visible={urlModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setUrlModalVisible(false)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === "ios" ? "padding" : "height"}
+          style={styles.modalBackdrop}
+        >
+          <View style={[styles.modalDialog, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+            <Text style={[styles.modalTitle, { color: theme.text }]}>Edit API Server URL</Text>
+            <TextInput
+              value={urlDraft}
+              onChangeText={setUrlDraft}
+              placeholder="https://hadlee-gallooned-miley.ngrok-free.app"
+              placeholderTextColor={theme.textMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              spellCheck={false}
+              keyboardType="url"
+              style={[
+                styles.input,
+                { backgroundColor: theme.surfaceAlt, borderColor: theme.border, color: theme.text },
+              ]}
+            />
+            <View style={styles.modalActions}>
+              <TouchableOpacity
+                onPress={() => setUrlModalVisible(false)}
+                style={[styles.modalBtn, { borderColor: theme.border, borderWidth: 1 }]}
+              >
+                <Text style={{ color: theme.text, fontWeight: "700" }}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={handleSaveServerUrl}
+                style={[styles.modalBtn, { backgroundColor: theme.primary }]}
+              >
+                <Text style={{ color: "#FFFFFF", fontWeight: "700" }}>Save</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
+  topRow: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    paddingHorizontal: 16,
+    paddingTop: 12,
+  },
+  menuBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    borderWidth: 1,
+    justifyContent: "center",
+    alignItems: "center",
+  },
   scroll: {
     flexGrow: 1,
     justifyContent: "center",
-    padding: 20,
+    paddingHorizontal: 20,
+    paddingBottom: 40,
     gap: 24,
   },
   brand: {
@@ -191,7 +268,7 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   title: {
-    fontSize: 24,
+    fontSize: 25,
     fontWeight: "800",
   },
   subtitle: {
@@ -259,5 +336,32 @@ const styles = StyleSheet.create({
   submitText: {
     fontSize: 16,
     fontWeight: "700",
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.5)",
+    justifyContent: "center",
+    padding: 20,
+  },
+  modalDialog: {
+    borderRadius: 16,
+    borderWidth: 1,
+    padding: 16,
+    gap: 12,
+  },
+  modalTitle: {
+    fontSize: 16,
+    fontWeight: "800",
+  },
+  modalActions: {
+    flexDirection: "row",
+    gap: 10,
+  },
+  modalBtn: {
+    flex: 1,
+    height: 42,
+    borderRadius: 10,
+    justifyContent: "center",
+    alignItems: "center",
   },
 });

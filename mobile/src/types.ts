@@ -1,4 +1,5 @@
 export type ThemeMode = "light" | "dark";
+export type OnuActionType = "reboot" | "deactivate" | "activate" | "delete";
 
 export interface OltStatus {
   olt_short: string;
@@ -33,6 +34,7 @@ export interface OnuMatch {
   ponid: string | null;
   onuid: string | null;
   onu_id: string;
+  short_id?: string;
   status: string;
   rx_optical_level: string;
   rx_dbm: number | null;
@@ -40,7 +42,13 @@ export interface OnuMatch {
   optical_href: string | null;
   config_href: string | null;
   reboot_href: string | null;
+  deactivate_href?: string | null;
+  activate_href?: string | null;
+  delete_href?: string | null;
   can_reboot: boolean;
+  can_deactivate?: boolean;
+  can_activate?: boolean;
+  can_delete?: boolean;
 }
 
 export interface SearchGroup {
@@ -55,6 +63,11 @@ export interface SearchResponse {
   groups: SearchGroup[];
   matches: OnuMatch[];
   warnings: string[];
+}
+
+export interface RxBatchResponse {
+  olt_short: string;
+  readings: Record<string, { rx_optical_level: string; rx_dbm: number | null }>;
 }
 
 export interface PortOption {
@@ -98,6 +111,7 @@ export interface OnuDetails {
   olt_short: string;
   pon_port: string;
   onu_id: string;
+  short_id?: string;
   status: string;
   rx_optical_level: string;
   rx_dbm: number | null;
@@ -105,12 +119,19 @@ export interface OnuDetails {
   wan: WanEntry[];
   wifi: WifiEntry[];
   can_reboot: boolean;
+  can_deactivate?: boolean;
+  can_activate?: boolean;
+  can_delete?: boolean;
   reboot_href: string | null;
+  deactivate_href?: string | null;
+  activate_href?: string | null;
+  delete_href?: string | null;
   warnings: string[];
 }
 
-export interface RebootResponse {
+export interface OnuActionResponse {
   success: boolean;
+  action: OnuActionType;
   olt_short: string;
   message: string;
   alert_text: string | null;

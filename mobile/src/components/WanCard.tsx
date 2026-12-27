@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React from "react";
 import { StyleSheet, Text, TouchableOpacity, View } from "react-native";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
@@ -13,8 +13,6 @@ interface Props {
 }
 
 export function WanCard({ entries, theme }: Props) {
-  const [revealed, setRevealed] = useState<Record<string, boolean>>({});
-
   async function copyValue(label: string, value: string) {
     if (!value) return;
     await Clipboard.setStringAsync(value);
@@ -29,12 +27,10 @@ export function WanCard({ entries, theme }: Props) {
         <Text style={{ color: theme.textMuted, fontSize: 14 }}>No WAN entries found.</Text>
       ) : (
         entries.map((wan, idx) => {
-          const key = `${wan.index}-${idx}`;
           const isConnected = wan.status.toLowerCase() === "connected";
-          const isShown = !!revealed[key];
           return (
             <View
-              key={key}
+              key={`${wan.index}-${idx}`}
               style={[styles.subCard, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }]}
             >
               <View style={styles.subHeader}>
@@ -77,29 +73,17 @@ export function WanCard({ entries, theme }: Props) {
               <View style={styles.fieldRow}>
                 <View style={styles.fieldText}>
                   <Text style={[styles.label, { color: theme.textMuted }]}>PPPoE Password</Text>
-                  <Text style={[styles.value, { color: theme.text }]} selectable={isShown}>
-                    {wan.password ? (isShown ? wan.password : "••••••••••") : "(none)"}
+                  <Text style={[styles.value, { color: theme.text }]} selectable>
+                    {wan.password || "(none)"}
                   </Text>
                 </View>
                 {!!wan.password && (
-                  <View style={styles.actions}>
-                    <TouchableOpacity
-                      onPress={() => setRevealed((prev) => ({ ...prev, [key]: !prev[key] }))}
-                      style={styles.iconBtn}
-                    >
-                      <Ionicons
-                        name={isShown ? "eye-off-outline" : "eye-outline"}
-                        size={18}
-                        color={theme.textMuted}
-                      />
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      onPress={() => copyValue("PPPoE Password", wan.password)}
-                      style={styles.iconBtn}
-                    >
-                      <Ionicons name="copy-outline" size={18} color={theme.primary} />
-                    </TouchableOpacity>
-                  </View>
+                  <TouchableOpacity
+                    onPress={() => copyValue("PPPoE Password", wan.password)}
+                    style={styles.iconBtn}
+                  >
+                    <Ionicons name="copy-outline" size={18} color={theme.primary} />
+                  </TouchableOpacity>
                 )}
               </View>
             </View>
@@ -157,11 +141,7 @@ const styles = StyleSheet.create({
   },
   value: {
     fontSize: 14,
-    fontWeight: "600",
-  },
-  actions: {
-    flexDirection: "row",
-    gap: 4,
+    fontWeight: "700",
   },
   iconBtn: {
     padding: 6,

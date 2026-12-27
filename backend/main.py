@@ -5,7 +5,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Path as ApiPath, Query, Request, status
@@ -109,7 +109,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="Syrotech OLT Manager API",
-    version="1.1.0",
+    version="1.2.0",
     description="Direct-HTTP local LAN API for Syrotech GPON OLTs (no browser automation, no CSV).",
     docs_url="/docs" if ENABLE_DOCS else None,
     redoc_url="/redoc" if ENABLE_DOCS else None,
@@ -192,15 +192,35 @@ class OnuDetailsRequest(BaseModel):
     optical_href: str | None = Field(default=None, max_length=256)
     config_href: str | None = Field(default=None, max_length=256)
     reboot_href: str | None = Field(default=None, max_length=256)
+    deactivate_href: str | None = Field(default=None, max_length=256)
+    activate_href: str | None = Field(default=None, max_length=256)
+    delete_href: str | None = Field(default=None, max_length=256)
     description: str | None = Field(default=None, max_length=128)
     pon_port: str | None = Field(default=None, max_length=32)
     onu_id: str | None = Field(default=None, max_length=64)
     status: str | None = Field(default=None, max_length=32)
 
 
+class RxBatchItem(BaseModel):
+    key: str = Field(..., min_length=1, max_length=64)
+    optical_href: str = Field(..., min_length=1, max_length=256)
+
+
+class RxBatchRequest(BaseModel):
+    olt_short: str = Field(..., min_length=1, max_length=64)
+    items: list[RxBatchItem] = Field(..., max_length=150)
+
+
 class RebootRequest(BaseModel):
     olt_short: str = Field(..., min_length=1, max_length=64)
     reboot_href: str = Field(..., min_length=1, max_length=256)
+    confirm: bool = False
+
+
+class OnuActionRequest(BaseModel):
+    olt_short: str = Field(..., min_length=1, max_length=64)
+    action: Literal["reboot", "deactivate", "activate", "delete"]
+    action_href: str = Field(..., min_length=1, max_length=256)
     confirm: bool = False
 
 
@@ -269,7 +289,7 @@ def logout(
 
 
 # ---------------------------------------------------------------------------
-# 2. OLT Status, Reconnect & Browse By Port ID
+# 2. OLT Status, Reconnect & Browse By Port ID (fast default: include_rx=false)
 # ---------------------------------------------------------------------------
 @app.get("/api/olts/status")
 def olts_status(_user: str = Depends(get_current_user)) -> dict[str, Any]:
@@ -300,7 +320,7 @@ def olts_reconnect(request: Request, user: str = Depends(get_current_user)) -> d
 def list_port_onus(
     olt_short: str = ApiPath(..., min_length=1, max_length=64),
     ponid: int = ApiPath(..., ge=1, le=64),
-    include_rx: bool = Query(default=True),
+    include_rx: bool = Query(default=False),
     _user: str = Depends(get_current_user),
 ) -> dict[str, Any]:
     try:
@@ -318,14 +338,14 @@ def list_port_onus(
 
 
 # ---------------------------------------------------------------------------
-# 3. ONU Search (Case-Insensitive, Separated 200 First Then 201)
+# 3. ONU Search (Fast Default: include_rx=false, Separated 200 -> 201) + On-Demand RX Batch
 # ---------------------------------------------------------------------------
 @app.get("/api/onus/search")
 def search_onus(
     request: Request,
     q: str = Query(..., min_length=1, max_length=100, description="Customer name, ONU ID, or serial/Info"),
     olt: str = Query(default="all", max_length=16, description="Optional OLT filter: all, 200, or 201"),
-    include_rx: bool = Query(default=True),
+    include_rx: bool = Query(default=False),
     user: str = Depends(get_current_user),
 ) -> dict[str, Any]:
     logger.info("Search q='%s' olt='%s' by user='%s' (%s)", q.strip().lower(), olt, user, _client_ip(request))
@@ -335,6 +355,27 @@ def search_onus(
             _attach_note_counts(group["matches"], olt_short=group["olt_short"])
         _attach_note_counts(result.get("matches", []))
         return result
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ConnectionError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except UpstreamOltError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
+@app.post("/api/onus/rx")
+def fetch_onus_rx_batch(
+    payload: RxBatchRequest,
+    _user: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        readings = olt_manager.fetch_rx_batch(
+            payload.olt_short,
+            [{"key": i.key, "optical_href": i.optical_href} for i in payload.items],
+        )
+        return {"olt_short": payload.olt_short, "readings": readings}
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
@@ -359,6 +400,9 @@ def onu_details(
             optical_href=payload.optical_href,
             config_href=payload.config_href,
             reboot_href=payload.reboot_href,
+            deactivate_href=payload.deactivate_href,
+            activate_href=payload.activate_href,
+            delete_href=payload.delete_href,
             description=payload.description,
             pon_port=payload.pon_port,
             onu_id=payload.onu_id,
@@ -402,29 +446,34 @@ def onu_details_by_ids(
 
 
 # ---------------------------------------------------------------------------
-# 5. ONU Reboot (Explicit Confirmation + Strict who=1 Allow-List + Audit Log)
+# 5. ONU Actions (Reboot / Deactivate / Activate / Delete — Confirmed + Audited)
 # ---------------------------------------------------------------------------
-@app.post("/api/onus/reboot")
-def reboot_onu(
-    payload: RebootRequest,
+@app.post("/api/onus/action")
+def onu_action(
+    payload: OnuActionRequest,
     request: Request,
     user: str = Depends(get_current_user),
 ) -> dict[str, Any]:
     ip = _client_ip(request)
     if payload.confirm is not True:
-        logger.warning("Rejected unconfirmed reboot request by user='%s' (%s)", user, ip)
+        logger.warning(
+            "Rejected unconfirmed %s request by user='%s' (%s)", payload.action, user, ip
+        )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Explicit confirmation (confirm=true) is required to reboot an ONU.",
+            detail=f"Explicit confirmation (confirm=true) is required to {payload.action} an ONU.",
         )
     try:
-        result = olt_manager.reboot_onu(payload.olt_short, payload.reboot_href)
+        result = olt_manager.execute_onu_action(
+            payload.olt_short, payload.action, payload.action_href
+        )
         logger.info(
-            "AUDIT REBOOT user='%s' ip=%s olt=%s target=%s alert='%s'",
+            "AUDIT %s user='%s' ip=%s olt=%s target=%s alert='%s'",
+            payload.action.upper(),
             user,
             ip,
             payload.olt_short,
-            payload.reboot_href,
+            payload.action_href,
             result.get("alert_text") or "",
         )
         return result
@@ -432,14 +481,36 @@ def reboot_onu(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         logger.warning(
-            "Blocked invalid reboot link by user='%s' ip=%s error='%s'", user, ip, exc
+            "Blocked invalid %s link by user='%s' ip=%s error='%s'",
+            payload.action,
+            user,
+            ip,
+            exc,
         )
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except ConnectionError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except UpstreamOltError as exc:
-        logger.error("Upstream reboot error on olt=%s: %s", payload.olt_short, exc)
+        logger.error("Upstream %s error on olt=%s: %s", payload.action, payload.olt_short, exc)
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
+@app.post("/api/onus/reboot")
+def reboot_onu(
+    payload: RebootRequest,
+    request: Request,
+    user: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    return onu_action(
+        OnuActionRequest(
+            olt_short=payload.olt_short,
+            action="reboot",
+            action_href=payload.reboot_href,
+            confirm=payload.confirm,
+        ),
+        request,
+        user,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -471,7 +542,13 @@ def create_note(
         note=payload.note,
         created_by=user,
     )
-    logger.info("Note #%d created by user='%s' for %s (%s)", created["id"], user, created["onu_name"], created["olt_short"])
+    logger.info(
+        "Note #%d created by user='%s' for %s (%s)",
+        created["id"],
+        user,
+        created["onu_name"],
+        created["olt_short"],
+    )
     return created
 
 

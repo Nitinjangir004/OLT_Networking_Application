@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
+  Modal,
   RefreshControl,
   ScrollView,
   StyleSheet,
@@ -11,30 +12,38 @@ import {
 import * as Haptics from "expo-haptics";
 import Toast from "react-native-toast-message";
 import { Ionicons } from "@expo/vector-icons";
+import { ActionConfirmModal } from "../components/ActionConfirmModal";
 import { NotesModal } from "../components/NotesModal";
+import { formatShortOnuId } from "../components/OnuTable";
 import { OpticalCard } from "../components/OpticalCard";
-import { RebootModal } from "../components/RebootModal";
 import { WanBindCard } from "../components/WanBindCard";
 import { WanCard } from "../components/WanCard";
 import { WifiCard } from "../components/WifiCard";
-import { extractApiError, getOnuDetails, rebootOnu } from "../services/api";
+import { executeOnuAction, extractApiError, getOnuDetails } from "../services/api";
 import type { AppTheme } from "../theme";
-import type { OnuDetails, OnuMatch } from "../types";
+import type { OnuActionType, OnuDetails, OnuMatch } from "../types";
 
 interface Props {
   match: OnuMatch;
   theme: AppTheme;
   onBack: () => void;
+  onActionCompleted?: (oltShort: string, ponPort?: string) => void;
 }
 
-export function OnuDetailsScreen({ match, theme, onBack }: Props) {
+export function OnuDetailsScreen({ match, theme, onBack, onActionCompleted }: Props) {
   const [details, setDetails] = useState<OnuDetails | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [rebootModalVisible, setRebootModalVisible] = useState(false);
-  const [rebooting, setRebooting] = useState(false);
+
+  const [pendingAction, setPendingAction] = useState<{
+    type: OnuActionType;
+    href: string;
+  } | null>(null);
+  const [submittingAction, setSubmittingAction] = useState(false);
+
   const [notesVisible, setNotesVisible] = useState(false);
+  const [infoVisible, setInfoVisible] = useState(false);
 
   const loadDetails = useCallback(
     async (isRefresh = false) => {
@@ -63,33 +72,53 @@ export function OnuDetailsScreen({ match, theme, onBack }: Props) {
     loadDetails(false);
   }, [loadDetails]);
 
-  async function handleConfirmReboot() {
-    if (!details?.reboot_href) return;
-    setRebooting(true);
+  async function handleConfirmAction() {
+    if (!pendingAction) return;
+    const oltShort = details?.olt_short || match.olt_short;
+    setSubmittingAction(true);
     try {
-      const resp = await rebootOnu(details.olt_short, details.reboot_href);
-      setRebootModalVisible(false);
+      const resp = await executeOnuAction(oltShort, pendingAction.type, pendingAction.href);
+      const actType = pendingAction.type;
+      setPendingAction(null);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
       Toast.show({
         type: "success",
-        text1: "Reboot command sent",
+        text1: `${actType.charAt(0).toUpperCase() + actType.slice(1)} sent`,
         text2: resp.alert_text || resp.message,
       });
+      onActionCompleted?.(oltShort, details?.pon_port || match.pon_port);
+      if (actType === "delete") {
+        onBack();
+      }
     } catch (err) {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => undefined);
-      Toast.show({ type: "error", text1: "Reboot failed", text2: extractApiError(err) });
+      Toast.show({
+        type: "error",
+        text1: `${pendingAction.type} failed`,
+        text2: extractApiError(err),
+      });
     } finally {
-      setRebooting(false);
+      setSubmittingAction(false);
     }
   }
 
-  const displayName = details?.display_name || match.display_name;
+  const onuName = details?.description || match.description;
   const statusVal = details?.status || match.status;
   const isOnline = statusVal.toLowerCase() === "online";
+  const shortId = formatShortOnuId(details?.onu_id || match.onu_id, details?.short_id || match.short_id);
+  const ponLabel = details?.pon_port || match.pon_port;
+  const oltShort = details?.olt_short || match.olt_short;
   const noteCount = details?.note_count ?? match.note_count ?? 0;
+  const warnings = details?.warnings || [];
+
+  const rebootHref = details?.reboot_href || match.reboot_href;
+  const deactivateHref = details?.deactivate_href || match.deactivate_href;
+  const activateHref = details?.activate_href || match.activate_href;
+  const deleteHref = details?.delete_href || match.delete_href;
 
   return (
     <View style={[styles.container, { backgroundColor: theme.bg }]}>
+      {/* Top Bar: Back + Clean ONU Name (no OLT tag) + Notes button */}
       <View style={styles.topBar}>
         <TouchableOpacity
           onPress={onBack}
@@ -97,8 +126,8 @@ export function OnuDetailsScreen({ match, theme, onBack }: Props) {
         >
           <Ionicons name="arrow-back" size={20} color={theme.text} />
         </TouchableOpacity>
-        <Text style={[styles.topTitle, { color: theme.text }]} numberOfLines={1}>
-          {displayName}
+        <Text style={[styles.topTitle, { color: theme.text }]} numberOfLines={1} selectable>
+          {onuName}
         </Text>
         <TouchableOpacity
           onPress={() => setNotesVisible(true)}
@@ -137,21 +166,28 @@ export function OnuDetailsScreen({ match, theme, onBack }: Props) {
           />
         }
       >
-        <View style={[styles.headerCard, { backgroundColor: theme.surface, borderColor: theme.border }]}>
-          <View style={styles.headerTop}>
-            <Text style={[styles.onuTitle, { color: theme.text }]} selectable>
-              {displayName}
-            </Text>
+        {/* Compact Summary Row: PON | Port ID | Status | OLT (colored badges only) */}
+        <View style={[styles.summaryCard, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+          <View style={styles.metaChip}>
+            <Text style={[styles.metaLabel, { color: theme.textMuted }]}>PON</Text>
+            <Text style={[styles.metaValue, { color: theme.text }]}>{ponLabel || "—"}</Text>
+          </View>
+          <View style={styles.metaChip}>
+            <Text style={[styles.metaLabel, { color: theme.textMuted }]}>Port ID</Text>
+            <Text style={[styles.metaValue, { color: theme.text }]}>{shortId || "—"}</Text>
+          </View>
+          <View style={styles.metaChip}>
+            <Text style={[styles.metaLabel, { color: theme.textMuted }]}>Status</Text>
             <View
               style={[
-                styles.statusBadge,
+                styles.coloredPill,
                 { backgroundColor: isOnline ? theme.successBg : theme.dangerBg },
               ]}
             >
               <Text
                 style={{
                   fontSize: 12,
-                  fontWeight: "700",
+                  fontWeight: "800",
                   color: isOnline ? theme.success : theme.danger,
                 }}
               >
@@ -159,19 +195,36 @@ export function OnuDetailsScreen({ match, theme, onBack }: Props) {
               </Text>
             </View>
           </View>
-          <Text style={[styles.metaLine, { color: theme.textMuted }]}>
-            OLT Address: {details?.olt_origin || match.olt_origin} [OLT {match.olt_short}]
-          </Text>
-          <Text style={[styles.metaLine, { color: theme.textMuted }]}>
-            {details?.pon_port || match.pon_port} • {details?.onu_id || match.onu_id}
-          </Text>
+          <View style={styles.metaChip}>
+            <Text style={[styles.metaLabel, { color: theme.textMuted }]}>OLT</Text>
+            <View
+              style={[
+                styles.coloredPill,
+                {
+                  backgroundColor: oltShort === "200" ? theme.successBg : theme.surfaceAlt,
+                  borderColor: oltShort === "200" ? theme.success : theme.primary,
+                  borderWidth: 1,
+                },
+              ]}
+            >
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: "800",
+                  color: oltShort === "200" ? theme.success : theme.primary,
+                }}
+              >
+                {oltShort}
+              </Text>
+            </View>
+          </View>
         </View>
 
         {loading && !details ? (
           <View style={styles.loadingWrap}>
             <ActivityIndicator size="large" color={theme.primary} />
             <Text style={{ color: theme.textMuted, fontSize: 14 }}>
-              Reading Optical, WAN & Wi-Fi details...
+              Loading Optical, WAN & Wi-Fi...
             </Text>
           </View>
         ) : errorMsg && !details ? (
@@ -198,55 +251,123 @@ export function OnuDetailsScreen({ match, theme, onBack }: Props) {
 
             <WanBindCard entries={details.wan} theme={theme} />
 
-            {details.warnings.length > 0 && (
-              <View style={[styles.notesCard, { backgroundColor: theme.warningBg, borderColor: theme.warning }]}>
-                <Text style={[styles.notesTitle, { color: theme.warning }]}>Info</Text>
-                {details.warnings.map((note, idx) => (
-                  <Text key={idx} style={{ color: theme.warning, fontSize: 12 }}>
-                    • {note}
-                  </Text>
-                ))}
-              </View>
-            )}
+            {/* Action Buttons: Reboot | Deactivate / Activate | Delete + Info 'i' Circle */}
+            <View style={styles.actionsCard}>
+              <View style={styles.actionGrid}>
+                {!!rebootHref && (
+                  <TouchableOpacity
+                    onPress={() => {
+                      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
+                      setPendingAction({ type: "reboot", href: rebootHref });
+                    }}
+                    style={[styles.actionBtn, { backgroundColor: theme.dangerBg, borderColor: theme.danger }]}
+                  >
+                    <Ionicons name="power" size={17} color={theme.danger} />
+                    <Text style={[styles.actionText, { color: theme.danger }]}>Reboot</Text>
+                  </TouchableOpacity>
+                )}
 
-            {details.can_reboot && details.reboot_href && (
-              <TouchableOpacity
-                onPress={() => {
-                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
-                  setRebootModalVisible(true);
-                }}
-                style={[styles.rebootBtn, { backgroundColor: theme.dangerBg, borderColor: theme.danger }]}
-              >
-                <Ionicons name="power" size={18} color={theme.danger} />
-                <Text style={[styles.rebootBtnText, { color: theme.danger }]}>Reboot ONU</Text>
-              </TouchableOpacity>
-            )}
+                {!!deactivateHref && (
+                  <TouchableOpacity
+                    onPress={() => {
+                      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
+                      setPendingAction({ type: "deactivate", href: deactivateHref });
+                    }}
+                    style={[styles.actionBtn, { backgroundColor: theme.warningBg, borderColor: theme.warning }]}
+                  >
+                    <Ionicons name="pause-circle-outline" size={17} color={theme.warning} />
+                    <Text style={[styles.actionText, { color: theme.warning }]}>Deactivate</Text>
+                  </TouchableOpacity>
+                )}
+
+                {!!activateHref && (
+                  <TouchableOpacity
+                    onPress={() => {
+                      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
+                      setPendingAction({ type: "activate", href: activateHref });
+                    }}
+                    style={[styles.actionBtn, { backgroundColor: theme.successBg, borderColor: theme.success }]}
+                  >
+                    <Ionicons name="play-circle-outline" size={17} color={theme.success} />
+                    <Text style={[styles.actionText, { color: theme.success }]}>Activate</Text>
+                  </TouchableOpacity>
+                )}
+
+                {!!deleteHref && (
+                  <TouchableOpacity
+                    onPress={() => {
+                      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy).catch(() => undefined);
+                      setPendingAction({ type: "delete", href: deleteHref });
+                    }}
+                    style={[styles.actionBtn, { backgroundColor: theme.danger, borderColor: theme.danger }]}
+                  >
+                    <Ionicons name="trash-outline" size={17} color="#FFFFFF" />
+                    <Text style={[styles.actionText, { color: "#FFFFFF" }]}>Delete</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+
+              {warnings.length > 0 && (
+                <TouchableOpacity
+                  onPress={() => setInfoVisible(true)}
+                  style={[styles.infoCircleBtn, { backgroundColor: theme.warningBg, borderColor: theme.warning }]}
+                  accessibilityLabel="Show info details"
+                >
+                  <Text style={{ color: theme.warning, fontSize: 16, fontWeight: "800" }}>i</Text>
+                </TouchableOpacity>
+              )}
+            </View>
           </>
         ) : null}
       </ScrollView>
 
-      <RebootModal
-        visible={rebootModalVisible}
-        displayName={displayName}
-        onuId={details?.onu_id || match.onu_id}
-        submitting={rebooting}
-        onCancel={() => setRebootModalVisible(false)}
-        onConfirm={handleConfirmReboot}
+      <ActionConfirmModal
+        visible={!!pendingAction}
+        action={pendingAction?.type || null}
+        displayName={onuName}
+        shortId={shortId}
+        submitting={submittingAction}
+        onCancel={() => setPendingAction(null)}
+        onConfirm={handleConfirmAction}
         theme={theme}
       />
 
       <NotesModal
         visible={notesVisible}
         target={{
-          olt_short: details?.olt_short || match.olt_short,
-          onu_name: details?.description || match.description,
+          olt_short: oltShort,
+          onu_name: onuName,
           onu_id: details?.onu_id || match.onu_id,
-          pon_port: details?.pon_port || match.pon_port,
+          pon_port: ponLabel,
         }}
         theme={theme}
         onClose={() => setNotesVisible(false)}
         onChanged={() => loadDetails(true)}
       />
+
+      {/* Info Modal triggered by circular 'i' button */}
+      <Modal
+        visible={infoVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setInfoVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={[styles.infoDialog, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+            <View style={styles.infoHeader}>
+              <Text style={[styles.infoTitle, { color: theme.text }]}>Info</Text>
+              <TouchableOpacity onPress={() => setInfoVisible(false)}>
+                <Ionicons name="close" size={22} color={theme.text} />
+              </TouchableOpacity>
+            </View>
+            {warnings.map((w, idx) => (
+              <Text key={idx} style={{ color: theme.textMuted, fontSize: 13, lineHeight: 19 }}>
+                • {w}
+              </Text>
+            ))}
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -272,7 +393,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   topTitle: {
-    fontSize: 16,
+    fontSize: 17,
     fontWeight: "800",
     flex: 1,
   },
@@ -290,31 +411,33 @@ const styles = StyleSheet.create({
     paddingBottom: 32,
     gap: 12,
   },
-  headerCard: {
+  summaryCard: {
     borderRadius: 16,
     borderWidth: 1,
-    padding: 16,
-    gap: 6,
-  },
-  headerTop: {
+    paddingHorizontal: 14,
+    paddingVertical: 12,
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
-    gap: 8,
   },
-  onuTitle: {
-    fontSize: 18,
+  metaChip: {
+    alignItems: "center",
+    gap: 4,
+  },
+  metaLabel: {
+    fontSize: 10,
+    fontWeight: "700",
+    textTransform: "uppercase",
+    letterSpacing: 0.4,
+  },
+  metaValue: {
+    fontSize: 14,
     fontWeight: "800",
-    flex: 1,
   },
-  statusBadge: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
+  coloredPill: {
+    paddingHorizontal: 9,
+    paddingVertical: 3,
     borderRadius: 999,
-  },
-  metaLine: {
-    fontSize: 13,
-    fontWeight: "500",
   },
   loadingWrap: {
     alignItems: "center",
@@ -333,29 +456,59 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderRadius: 8,
   },
-  notesCard: {
+  actionsCard: {
+    gap: 12,
+    alignItems: "center",
+    marginTop: 4,
+  },
+  actionGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+    width: "100%",
+  },
+  actionBtn: {
+    flexGrow: 1,
+    minWidth: "45%",
+    height: 46,
     borderRadius: 12,
-    borderWidth: 1,
-    padding: 12,
-    gap: 4,
-  },
-  notesTitle: {
-    fontSize: 12,
-    fontWeight: "800",
-    textTransform: "uppercase",
-  },
-  rebootBtn: {
-    height: 50,
-    borderRadius: 14,
-    borderWidth: 1.5,
+    borderWidth: 1.2,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    gap: 8,
-    marginTop: 6,
+    gap: 6,
   },
-  rebootBtnText: {
-    fontSize: 15,
+  actionText: {
+    fontSize: 14,
+    fontWeight: "800",
+  },
+  infoCircleBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    borderWidth: 1.5,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.5)",
+    justifyContent: "center",
+    padding: 20,
+  },
+  infoDialog: {
+    borderRadius: 16,
+    borderWidth: 1,
+    padding: 16,
+    gap: 10,
+  },
+  infoHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  infoTitle: {
+    fontSize: 16,
     fontWeight: "800",
   },
 });

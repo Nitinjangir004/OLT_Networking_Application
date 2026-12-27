@@ -1,9 +1,18 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ActivityIndicator,
   Modal,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   TouchableOpacity,
@@ -11,19 +20,23 @@ import {
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import Toast from "react-native-toast-message";
-import { NotesModal, type NoteTarget } from "../components/NotesModal";
-import { OltStatusBar } from "../components/OltStatusBar";
-import { OnuTable } from "../components/OnuTable";
+import { OnuTable, formatShortOnuId } from "../components/OnuTable";
 import {
   extractApiError,
+  fetchRxBatch,
   getOltStatus,
   getPortOnus,
   reconnectOlts,
   searchOnus,
 } from "../services/api";
-import { addRecentSearch, loadRecentSearches } from "../services/storage";
+import { addRecentOnu, loadRecentOnus } from "../services/storage";
 import type { AppTheme } from "../theme";
 import type { OltStatus, OnuMatch, SearchGroup } from "../types";
+
+export interface SearchScreenHandle {
+  handleBackFromSearch: () => boolean;
+  invalidateAfterAction: (oltShort: string, ponPort?: string) => void;
+}
 
 interface Props {
   theme: AppTheme;
@@ -33,18 +46,40 @@ interface Props {
   statusRefreshKey: number;
 }
 
+interface CachedPortData {
+  totalPorts: number;
+  onuCount: string;
+  onus: OnuMatch[];
+}
+
 const DEFAULT_PORT_COUNT: Record<string, number> = { "200": 8, "201": 16 };
 const INITIAL_VISIBLE_COUNT = 12;
 
-export function SearchScreen({
-  theme,
-  onSelectOnu,
-  onOpenSettings,
-  onOpenNotes,
-  statusRefreshKey,
-}: Props) {
+function sortItems(items: OnuMatch[], offlineFirst: boolean, sortByRx: boolean, rxOn: boolean): OnuMatch[] {
+  const copy = [...items];
+  copy.sort((a, b) => {
+    if (offlineFirst) {
+      const aOff = a.status.trim().toLowerCase() !== "online" ? 0 : 1;
+      const bOff = b.status.trim().toLowerCase() !== "online" ? 0 : 1;
+      if (aOff !== bOff) return aOff - bOff;
+    }
+    if (sortByRx && rxOn) {
+      // Weakest (most negative) RX dBm first; missing readings last
+      const aVal = a.rx_dbm !== null && !Number.isNaN(a.rx_dbm) ? a.rx_dbm : 999;
+      const bVal = b.rx_dbm !== null && !Number.isNaN(b.rx_dbm) ? b.rx_dbm : 999;
+      if (aVal !== bVal) return aVal - bVal;
+    }
+    return 0;
+  });
+  return copy;
+}
+
+export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function SearchScreen(
+  { theme, onSelectOnu, onOpenSettings, onOpenNotes, statusRefreshKey },
+  ref
+) {
   const [olts, setOlts] = useState<OltStatus[]>([]);
-  const [allOffline, setAllOffline] = useState(false);
+  const [statusModalVisible, setStatusModalVisible] = useState(false);
   const [loadingStatus, setLoadingStatus] = useState(false);
 
   const [query, setQuery] = useState("");
@@ -53,10 +88,18 @@ export function SearchScreen({
   const [searchFilter, setSearchFilter] = useState<"all" | "200" | "201">("all");
   const [groups, setGroups] = useState<SearchGroup[]>([]);
   const [warnings, setWarnings] = useState<string[]>([]);
-  const [recentSearches, setRecentSearches] = useState<string[]>([]);
   const [visiblePerGroup, setVisiblePerGroup] = useState<Record<string, number>>({});
 
-  // Before-Search Browse State (shows ONLY one OLT at a time: 200 OR 201)
+  // Recently viewed ONUs (not search strings!)
+  const [recentOnus, setRecentOnus] = useState<OnuMatch[]>([]);
+
+  // RX Toggle (OFF by default for low latency) + Sort Toggles
+  const [showRx, setShowRx] = useState(false);
+  const [loadingRx, setLoadingRx] = useState(false);
+  const [offlineFirst, setOfflineFirst] = useState(false);
+  const [sortByRx, setSortByRx] = useState(false);
+
+  // Browse State (one OLT at a time: 200 OR 201) + client-side port cache
   const [browseOlt, setBrowseOlt] = useState<"200" | "201">("200");
   const [browsePort, setBrowsePort] = useState<number>(1);
   const [portPickerVisible, setPortPickerVisible] = useState(false);
@@ -66,29 +109,19 @@ export function SearchScreen({
   const [loadingPort, setLoadingPort] = useState(false);
   const [browseVisibleCount, setBrowseVisibleCount] = useState<number>(20);
 
-  // Per-ONU Note Modal
-  const [noteTarget, setNoteTarget] = useState<NoteTarget | null>(null);
+  const portCacheRef = useRef<Record<string, CachedPortData>>({});
+  const lastStatusKeyRef = useRef<number>(-1);
 
-  const fetchStatus = useCallback(async (showFailoverToast = false) => {
+  const fetchStatus = useCallback(async (showToast = false) => {
     setLoadingStatus(true);
     try {
       const data = await getOltStatus();
-      // Keep 200 before 201
-      const sorted = [...data.olts].sort((a, b) => (a.olt_short === "200" ? -1 : b.olt_short === "200" ? 1 : 0));
+      const sorted = [...data.olts].sort((a, b) =>
+        a.olt_short === "200" ? -1 : b.olt_short === "200" ? 1 : 0
+      );
       setOlts(sorted);
-      setAllOffline(data.all_offline);
-      if (showFailoverToast) {
-        if (data.all_offline) {
-          Toast.show({ type: "error", text1: "Both OLTs offline", text2: "Tap Reconnect to retry" });
-        } else if (data.connected_count < data.total_count) {
-          const offline = sorted.filter((o) => !o.connected).map((o) => o.olt_short).join(", ");
-          const online = sorted.filter((o) => o.connected).map((o) => o.olt_short).join(", ");
-          Toast.show({
-            type: "info",
-            text1: `OLT ${offline} unreachable`,
-            text2: `Active: OLT ${online}`,
-          });
-        }
+      if (showToast && data.all_offline) {
+        Toast.show({ type: "error", text1: "Both OLTs offline", text2: "Tap status circle to reconnect" });
       }
     } catch (err) {
       Toast.show({ type: "error", text1: "Status check failed", text2: extractApiError(err) });
@@ -97,65 +130,184 @@ export function SearchScreen({
     }
   }, []);
 
-  const loadPortView = useCallback(async (olt: "200" | "201", ponid: number) => {
-    setLoadingPort(true);
-    setBrowseVisibleCount(20);
-    try {
-      const data = await getPortOnus(olt, ponid, true);
-      setPortTotalCount(data.total_ports || DEFAULT_PORT_COUNT[olt] || 8);
-      setOnuCountLabel(data.onu_count || `${data.online_count}/${data.total_count}`);
-      setPortOnus(data.onus);
-    } catch (err) {
-      setPortOnus([]);
-      setOnuCountLabel("—");
-      Toast.show({
-        type: "error",
-        text1: `OLT ${olt} PON${ponid} load failed`,
-        text2: extractApiError(err),
-      });
-    } finally {
-      setLoadingPort(false);
-    }
-  }, []);
+  const populateRxForOltItems = useCallback(
+    async (oltShort: string, items: OnuMatch[]): Promise<Record<string, { rx_optical_level: string; rx_dbm: number | null }>> => {
+      const missing = items.filter(
+        (it) => it.olt_short === oltShort && it.optical_href && it.rx_dbm === null && it.rx_optical_level === "Not reported"
+      );
+      if (missing.length === 0) return {};
+      const resp = await fetchRxBatch(
+        oltShort,
+        missing.map((m) => ({ key: m.onu_id, optical_href: String(m.optical_href) }))
+      );
+      return resp.readings || {};
+    },
+    []
+  );
 
-  useEffect(() => {
-    loadRecentSearches().then(setRecentSearches).catch(() => undefined);
-    fetchStatus(true);
-  }, [fetchStatus, statusRefreshKey]);
+  const applyRxReadings = useCallback(
+    (
+      list: OnuMatch[],
+      oltShort: string,
+      readings: Record<string, { rx_optical_level: string; rx_dbm: number | null }>
+    ): OnuMatch[] =>
+      list.map((item) => {
+        if (item.olt_short !== oltShort) return item;
+        const hit = readings[item.onu_id];
+        if (!hit) return item;
+        return { ...item, rx_optical_level: hit.rx_optical_level, rx_dbm: hit.rx_dbm };
+      }),
+    []
+  );
 
-  useEffect(() => {
-    if (!isSearchMode) {
-      const maxPorts = DEFAULT_PORT_COUNT[browseOlt] || 8;
-      const safePort = browsePort > maxPorts ? 1 : browsePort;
-      if (safePort !== browsePort) {
-        setBrowsePort(safePort);
+  const loadPortView = useCallback(
+    async (olt: "200" | "201", ponid: number, forceRefresh = false) => {
+      const cacheKey = `${olt}:${ponid}`;
+      const cached = portCacheRef.current[cacheKey];
+      if (!forceRefresh && cached) {
+        setPortTotalCount(cached.totalPorts);
+        setOnuCountLabel(cached.onuCount);
+        setPortOnus(cached.onus);
+        setBrowseVisibleCount(20);
         return;
       }
-      setPortTotalCount(maxPorts);
-      loadPortView(browseOlt, safePort);
-    }
-  }, [browseOlt, browsePort, isSearchMode, statusRefreshKey, loadPortView]);
+
+      setLoadingPort(true);
+      setBrowseVisibleCount(20);
+      try {
+        const data = await getPortOnus(olt, ponid, showRx);
+        const total = data.total_ports || DEFAULT_PORT_COUNT[olt] || 8;
+        const countStr = data.onu_count || `${data.online_count}/${data.total_count}`;
+        portCacheRef.current[cacheKey] = {
+          totalPorts: total,
+          onuCount: countStr,
+          onus: data.onus,
+        };
+        setPortTotalCount(total);
+        setOnuCountLabel(countStr);
+        setPortOnus(data.onus);
+      } catch (err) {
+        if (!cached) {
+          setPortOnus([]);
+          setOnuCountLabel("—");
+        }
+        Toast.show({
+          type: "error",
+          text1: `OLT ${olt} PON${ponid} load failed`,
+          text2: extractApiError(err),
+        });
+      } finally {
+        setLoadingPort(false);
+      }
+    },
+    [showRx]
+  );
+
+  // Initial load + explicit server URL / login refresh only
+  useEffect(() => {
+    if (lastStatusKeyRef.current === statusRefreshKey) return;
+    lastStatusKeyRef.current = statusRefreshKey;
+    portCacheRef.current = {};
+    loadRecentOnus().then(setRecentOnus).catch(() => undefined);
+    fetchStatus(true);
+    loadPortView(browseOlt, browsePort, true);
+  }, [statusRefreshKey, fetchStatus, loadPortView, browseOlt, browsePort]);
+
+  const handleToggleRx = useCallback(
+    async (enabled: boolean) => {
+      setShowRx(enabled);
+      if (!enabled) {
+        setSortByRx(false);
+        return;
+      }
+
+      setLoadingRx(true);
+      try {
+        if (isSearchMode) {
+          const nextGroups: SearchGroup[] = [];
+          for (const g of groups) {
+            const readings = await populateRxForOltItems(g.olt_short, g.matches);
+            const updatedMatches =
+              Object.keys(readings).length > 0
+                ? applyRxReadings(g.matches, g.olt_short, readings)
+                : g.matches;
+            nextGroups.push({ ...g, matches: updatedMatches });
+          }
+          setGroups(nextGroups);
+        } else {
+          const readings = await populateRxForOltItems(browseOlt, portOnus);
+          if (Object.keys(readings).length > 0) {
+            const updated = applyRxReadings(portOnus, browseOlt, readings);
+            setPortOnus(updated);
+            const key = `${browseOlt}:${browsePort}`;
+            if (portCacheRef.current[key]) {
+              portCacheRef.current[key] = { ...portCacheRef.current[key], onus: updated };
+            }
+          }
+        }
+      } catch (err) {
+        Toast.show({ type: "error", text1: "RX fetch failed", text2: extractApiError(err) });
+      } finally {
+        setLoadingRx(false);
+      }
+    },
+    [isSearchMode, groups, browseOlt, browsePort, portOnus, populateRxForOltItems, applyRxReadings]
+  );
+
+  const runSearch = useCallback(
+    async (overrideQuery?: string) => {
+      const rawTerm = (overrideQuery ?? query).trim();
+      if (!rawTerm) {
+        setIsSearchMode(false);
+        return;
+      }
+      const lowerTerm = rawTerm.toLowerCase();
+      setQuery(rawTerm);
+      setSearching(true);
+      setIsSearchMode(true);
+      setWarnings([]);
+      setVisiblePerGroup({});
+
+      try {
+        const resp = await searchOnus(lowerTerm, "all", showRx);
+        const ordered = [...(resp.groups || [])].sort((a, b) =>
+          a.olt_short === "200" ? -1 : b.olt_short === "200" ? 1 : 0
+        );
+        setGroups(ordered);
+        setWarnings(resp.warnings || []);
+
+        const totalFound = ordered.reduce((sum, g) => sum + g.count, 0);
+        Toast.show({
+          type: totalFound === 0 ? "info" : "success",
+          text1: totalFound === 0 ? "No matching ONU found" : `Found ${totalFound} match(es)`,
+          text2: ordered.map((g) => `OLT ${g.olt_short}: ${g.count}`).join(" • "),
+          visibilityTime: 2000,
+        });
+      } catch (err) {
+        setGroups([]);
+        Toast.show({ type: "error", text1: "Search failed", text2: extractApiError(err) });
+      } finally {
+        setSearching(false);
+      }
+    },
+    [query, showRx]
+  );
 
   async function handleReconnect() {
     setLoadingStatus(true);
     try {
       const data = await reconnectOlts();
-      const sorted = [...data.olts].sort((a, b) => (a.olt_short === "200" ? -1 : b.olt_short === "200" ? 1 : 0));
+      const sorted = [...data.olts].sort((a, b) =>
+        a.olt_short === "200" ? -1 : b.olt_short === "200" ? 1 : 0
+      );
       setOlts(sorted);
-      setAllOffline(data.all_offline);
       if (data.all_offline) {
-        Toast.show({ type: "error", text1: "Both OLTs offline", text2: "Check LAN & retry" });
+        Toast.show({ type: "error", text1: "Both OLTs offline" });
       } else if (data.connected_count < data.total_count) {
         const offline = sorted.filter((o) => !o.connected).map((o) => o.olt_short).join(", ");
-        const online = sorted.filter((o) => o.connected).map((o) => o.olt_short).join(", ");
-        Toast.show({
-          type: "info",
-          text1: `OLT ${offline} skipped`,
-          text2: `Connected to OLT ${online}`,
-        });
+        Toast.show({ type: "info", text1: `OLT ${offline} offline` });
       } else {
-        Toast.show({ type: "success", text1: "All OLTs connected" });
-        if (!isSearchMode) loadPortView(browseOlt, browsePort);
+        Toast.show({ type: "success", text1: "Both OLTs connected" });
       }
     } catch (err) {
       Toast.show({ type: "error", text1: "Reconnect failed", text2: extractApiError(err) });
@@ -164,139 +316,138 @@ export function SearchScreen({
     }
   }
 
-  async function runSearch(overrideQuery?: string) {
-    const rawTerm = (overrideQuery ?? query).trim();
-    if (!rawTerm) {
-      setIsSearchMode(false);
-      setGroups([]);
-      setWarnings([]);
-      return;
+  function handleHeaderRefresh() {
+    if (isSearchMode && query.trim()) {
+      runSearch(query);
+    } else {
+      loadPortView(browseOlt, browsePort, true);
     }
-    const lowerTerm = rawTerm.toLowerCase();
-    setQuery(rawTerm);
-    setSearching(true);
-    setIsSearchMode(true);
-    setWarnings([]);
-    setVisiblePerGroup({});
-
-    try {
-      const resp = await searchOnus(lowerTerm, "all", true);
-      // Guarantee 200 first, then 201
-      const ordered = [...(resp.groups || [])].sort((a, b) =>
-        a.olt_short === "200" ? -1 : b.olt_short === "200" ? 1 : 0
-      );
-      setGroups(ordered);
-      setWarnings(resp.warnings || []);
-
-      const nextRecent = await addRecentSearch(lowerTerm);
-      setRecentSearches(nextRecent);
-
-      const totalFound = ordered.reduce((sum, g) => sum + g.count, 0);
-      if (totalFound === 0) {
-        Toast.show({ type: "info", text1: "No matching ONU found", text2: `"${lowerTerm}"` });
-      } else {
-        Toast.show({
-          type: "success",
-          text1: `Found ${totalFound} match(es)`,
-          text2: ordered.map((g) => `OLT ${g.olt_short}: ${g.count}`).join(" • "),
-          visibilityTime: 2200,
-        });
-      }
-      if (resp.warnings && resp.warnings.length > 0) {
-        Toast.show({ type: "info", text1: "Scan note", text2: resp.warnings[0] });
-      }
-    } catch (err) {
-      setGroups([]);
-      Toast.show({ type: "error", text1: "Search failed", text2: extractApiError(err) });
-    } finally {
-      setSearching(false);
-    }
-  }
-
-  function clearSearch() {
-    setQuery("");
-    setIsSearchMode(false);
-    setGroups([]);
-    setWarnings([]);
-    setSearchFilter("all");
+    fetchStatus(false);
   }
 
   function handleSelectBrowseOlt(nextOlt: "200" | "201") {
     if (nextOlt === browseOlt) return;
     setBrowseOlt(nextOlt);
-    setBrowsePort(1);
+    const maxPorts = DEFAULT_PORT_COUNT[nextOlt] || 8;
+    const nextPort = browsePort > maxPorts ? 1 : browsePort;
+    setBrowsePort(nextPort);
+    setPortTotalCount(maxPorts);
+    loadPortView(nextOlt, nextPort, false);
   }
 
-  function refreshCurrentListAfterNoteChange() {
-    if (isSearchMode && query.trim()) {
-      runSearch(query);
-    } else if (!isSearchMode) {
-      loadPortView(browseOlt, browsePort);
-    }
+  function handleSelectBrowsePort(nextPort: number) {
+    setPortPickerVisible(false);
+    setBrowsePort(nextPort);
+    loadPortView(browseOlt, nextPort, false);
   }
 
-  const displayedGroups = groups.filter((g) =>
-    searchFilter === "all" ? true : g.olt_short === searchFilter
+  async function handleOpenOnu(match: OnuMatch) {
+    const updated = await addRecentOnu(match).catch(() => recentOnus);
+    setRecentOnus(updated);
+    onSelectOnu(match);
+  }
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      // Back from Search results returns to cached Home Port View (0 API calls!)
+      handleBackFromSearch: () => {
+        if (isSearchMode) {
+          setIsSearchMode(false);
+          return true;
+        }
+        return false;
+      },
+      // Called only after destructive actions (delete/activate/deactivate) so cache updates
+      invalidateAfterAction: (oltShort: string, ponPort?: string) => {
+        const m = ponPort?.match(/(\d+)/);
+        if (m) {
+          delete portCacheRef.current[`${oltShort}:${m[1]}`];
+        }
+      },
+    }),
+    [isSearchMode]
+  );
+
+  // Dual-color circle colors: left half = 200, right half = 201
+  const olt200 = olts.find((o) => o.olt_short === "200");
+  const olt201 = olts.find((o) => o.olt_short === "201");
+  const color200 = olt200?.connected ? theme.success : theme.danger;
+  const color201 = olt201?.connected ? theme.success : theme.danger;
+
+  const sortedPortOnus = useMemo(
+    () => sortItems(portOnus, offlineFirst, sortByRx, showRx),
+    [portOnus, offlineFirst, sortByRx, showRx]
+  );
+
+  const displayedGroups = useMemo(
+    () =>
+      groups
+        .filter((g) => (searchFilter === "all" ? true : g.olt_short === searchFilter))
+        .map((g) => ({
+          ...g,
+          matches: sortItems(g.matches, offlineFirst, sortByRx, showRx),
+        })),
+    [groups, searchFilter, offlineFirst, sortByRx, showRx]
   );
 
   const portNumbers = Array.from({ length: portTotalCount }, (_, i) => i + 1);
 
   return (
     <View style={[styles.container, { backgroundColor: theme.bg }]}>
-      {/* Header */}
+      {/* Compact Header: Syrotech-OLT | Notes | Dual-color Status Circle | Refresh | Settings */}
       <View style={styles.header}>
-        <View style={{ flex: 1 }}>
-          <Text style={[styles.title, { color: theme.text }]}>ONU Search</Text>
-          <Text style={[styles.subtitle, { color: theme.textMuted }]}>
-            Syrotech GPON Multi-OLT
-          </Text>
+        <Text style={[styles.title, { color: theme.text }]} numberOfLines={1}>
+          Syrotech-OLT
+        </Text>
+
+        <View style={styles.headerActions}>
+          <TouchableOpacity
+            onPress={onOpenNotes}
+            style={[styles.iconBtn, { backgroundColor: theme.surface, borderColor: theme.border }]}
+            accessibilityLabel="Open notes"
+          >
+            <Ionicons name="document-text-outline" size={19} color={theme.primary} />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            onPress={() => setStatusModalVisible(true)}
+            style={[styles.iconBtn, { backgroundColor: theme.surface, borderColor: theme.border }]}
+            accessibilityLabel="OLT connection status"
+          >
+            <View style={styles.dualCircle}>
+              <View style={[styles.halfCircle, { backgroundColor: color200 }]} />
+              <View style={[styles.halfCircle, { backgroundColor: color201 }]} />
+            </View>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            onPress={handleHeaderRefresh}
+            disabled={loadingPort || searching}
+            style={[styles.iconBtn, { backgroundColor: theme.surface, borderColor: theme.border }]}
+            accessibilityLabel="Refresh data"
+          >
+            {loadingPort || searching ? (
+              <ActivityIndicator size="small" color={theme.primary} />
+            ) : (
+              <Ionicons name="refresh" size={19} color={theme.primary} />
+            )}
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            onPress={onOpenSettings}
+            style={[styles.iconBtn, { backgroundColor: theme.surface, borderColor: theme.border }]}
+            accessibilityLabel="Open settings"
+          >
+            <Ionicons name="settings-outline" size={19} color={theme.text} />
+          </TouchableOpacity>
         </View>
-        <TouchableOpacity
-          onPress={onOpenNotes}
-          style={[styles.headerBtn, { backgroundColor: theme.surface, borderColor: theme.border }]}
-          accessibilityLabel="Open all notes"
-        >
-          <Ionicons name="document-text-outline" size={18} color={theme.primary} />
-          <Text style={{ color: theme.primary, fontSize: 12, fontWeight: "700" }}>Notes</Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          onPress={onOpenSettings}
-          style={[styles.iconBtn, { backgroundColor: theme.surface, borderColor: theme.border }]}
-          accessibilityLabel="Open settings"
-        >
-          <Ionicons name="settings-outline" size={20} color={theme.text} />
-        </TouchableOpacity>
       </View>
 
       <ScrollView
         contentContainerStyle={styles.scrollContent}
         keyboardShouldPersistTaps="handled"
       >
-        <OltStatusBar
-          olts={olts}
-          loading={loadingStatus}
-          onReconnect={handleReconnect}
-          theme={theme}
-        />
-
-        {allOffline && (
-          <View style={[styles.offlineBanner, { backgroundColor: theme.dangerBg, borderColor: theme.danger }]}>
-            <View style={styles.offlineTextWrap}>
-              <Ionicons name="cloud-offline-outline" size={20} color={theme.danger} />
-              <Text style={[styles.offlineText, { color: theme.danger }]}>
-                Both OLTs are offline. Tap Retry when network is back.
-              </Text>
-            </View>
-            <TouchableOpacity
-              onPress={handleReconnect}
-              disabled={loadingStatus}
-              style={[styles.retryBtn, { backgroundColor: theme.danger }]}
-            >
-              <Text style={styles.retryText}>Retry</Text>
-            </TouchableOpacity>
-          </View>
-        )}
-
         {/* Search Input */}
         <View style={styles.searchRow}>
           <View style={[styles.searchBox, { backgroundColor: theme.surface, borderColor: theme.border }]}>
@@ -304,7 +455,7 @@ export function SearchScreen({
             <TextInput
               value={query}
               onChangeText={setQuery}
-              placeholder="Search ONU / Customer Name..."
+              placeholder="Search ONU / Customer..."
               placeholderTextColor={theme.textMuted}
               autoCapitalize="none"
               autoCorrect={false}
@@ -314,7 +465,13 @@ export function SearchScreen({
               style={[styles.searchInput, { color: theme.text }]}
             />
             {!!query && (
-              <TouchableOpacity onPress={clearSearch} accessibilityLabel="Clear search">
+              <TouchableOpacity
+                onPress={() => {
+                  setQuery("");
+                  setIsSearchMode(false);
+                }}
+                accessibilityLabel="Clear search"
+              >
                 <Ionicons name="close-circle" size={18} color={theme.textMuted} />
               </TouchableOpacity>
             )}
@@ -333,34 +490,107 @@ export function SearchScreen({
           </TouchableOpacity>
         </View>
 
-        {/* Recent Searches */}
-        {recentSearches.length > 0 && (
+        {/* Recent Viewed ONUs */}
+        {recentOnus.length > 0 && (
           <View style={styles.recentWrap}>
             <Text style={[styles.sectionMicro, { color: theme.textMuted }]}>Recent</Text>
-            <View style={styles.chipsRow}>
-              {recentSearches.map((item) => (
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipsRow}>
+              {recentOnus.map((item) => (
                 <TouchableOpacity
-                  key={item}
-                  onPress={() => runSearch(item)}
+                  key={`${item.olt_short}-${item.onu_id}`}
+                  onPress={() => handleOpenOnu(item)}
                   style={[styles.chip, { backgroundColor: theme.surface, borderColor: theme.border }]}
                 >
-                  <Text style={[styles.chipText, { color: theme.text }]}>{item}</Text>
+                  <Text style={[styles.chipText, { color: theme.text }]}>
+                    {item.description}
+                  </Text>
+                  <Text style={{ fontSize: 10, fontWeight: "700", color: theme.textMuted }}>
+                    {formatShortOnuId(item.onu_id, item.short_id)}
+                  </Text>
                 </TouchableOpacity>
               ))}
-            </View>
+            </ScrollView>
           </View>
         )}
 
-        {/* ================================================================ */}
-        {/* MODE A: AFTER SEARCH (Separated 200 List first, then 201 List)   */}
-        {/* ================================================================ */}
+        {/* Controls Bar: RX Toggle + Sort Offline First + Sort RX (only when RX ON) */}
+        <View style={styles.toolsRow}>
+          <View style={[styles.rxTogglePill, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+            <Text style={{ color: theme.text, fontSize: 12, fontWeight: "700" }}>RX</Text>
+            {loadingRx ? (
+              <ActivityIndicator size="small" color={theme.primary} style={{ marginHorizontal: 6 }} />
+            ) : (
+              <Switch
+                value={showRx}
+                onValueChange={handleToggleRx}
+                style={{ transform: [{ scaleX: 0.8 }, { scaleY: 0.8 }] }}
+              />
+            )}
+          </View>
+
+          <TouchableOpacity
+            onPress={() => setOfflineFirst((prev) => !prev)}
+            style={[
+              styles.sortBtn,
+              {
+                backgroundColor: offlineFirst ? theme.dangerBg : theme.surface,
+                borderColor: offlineFirst ? theme.danger : theme.border,
+              },
+            ]}
+          >
+            <Ionicons
+              name="swap-vertical"
+              size={14}
+              color={offlineFirst ? theme.danger : theme.textMuted}
+            />
+            <Text
+              style={{
+                fontSize: 12,
+                fontWeight: "700",
+                color: offlineFirst ? theme.danger : theme.text,
+              }}
+            >
+              Offline First
+            </Text>
+          </TouchableOpacity>
+
+          {showRx && (
+            <TouchableOpacity
+              onPress={() => setSortByRx((prev) => !prev)}
+              style={[
+                styles.sortBtn,
+                {
+                  backgroundColor: sortByRx ? theme.primary : theme.surface,
+                  borderColor: sortByRx ? theme.primary : theme.border,
+                },
+              ]}
+            >
+              <Ionicons
+                name="pulse"
+                size={14}
+                color={sortByRx ? "#FFFFFF" : theme.textMuted}
+              />
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: "700",
+                  color: sortByRx ? "#FFFFFF" : theme.text,
+                }}
+              >
+                Sort RX
+              </Text>
+            </TouchableOpacity>
+          )}
+        </View>
+
+        {/* MODE A: AFTER SEARCH (Separated 200 List first, then 201 List) */}
         {isSearchMode ? (
-          <View style={{ gap: 12 }}>
+          <View style={{ gap: 11 }}>
             <View style={styles.filterHeader}>
-              <Text style={[styles.sectionMicro, { color: theme.textMuted }]}>Filter</Text>
-              <TouchableOpacity onPress={clearSearch}>
+              <Text style={[styles.sectionMicro, { color: theme.textMuted }]}>Search Results</Text>
+              <TouchableOpacity onPress={() => setIsSearchMode(false)}>
                 <Text style={{ color: theme.primary, fontSize: 12, fontWeight: "700" }}>
-                  Back to Port View
+                  ← Back to Home
                 </Text>
               </TouchableOpacity>
             </View>
@@ -422,15 +652,8 @@ export function SearchScreen({
                     <OnuTable
                       items={group.matches}
                       theme={theme}
-                      onPressOnu={onSelectOnu}
-                      onPressNotes={(item) =>
-                        setNoteTarget({
-                          olt_short: item.olt_short,
-                          onu_name: item.description,
-                          onu_id: item.onu_id,
-                          pon_port: item.pon_port,
-                        })
-                      }
+                      showRx={showRx}
+                      onPressOnu={handleOpenOnu}
                       maxVisible={maxVis}
                       onShowMore={() =>
                         setVisiblePerGroup((prev) => ({
@@ -446,10 +669,8 @@ export function SearchScreen({
             )}
           </View>
         ) : (
-          /* ================================================================ */
-          /* MODE B: BEFORE SEARCH (One OLT at a time + Port ID + ONU Count)  */
-          /* ================================================================ */
-          <View style={{ gap: 12 }}>
+          /* MODE B: BEFORE SEARCH (One OLT at a time + Port ID + ONU Count) */
+          <View style={{ gap: 11 }}>
             <View style={[styles.segmentBar, { backgroundColor: theme.surface, borderColor: theme.border }]}>
               {(["200", "201"] as const).map((oltKey) => {
                 const active = browseOlt === oltKey;
@@ -468,7 +689,6 @@ export function SearchScreen({
               })}
             </View>
 
-            {/* Port ID dropdown + ONU Count row matching hand-drawn diagram */}
             <View style={[styles.controlsCard, { backgroundColor: theme.surface, borderColor: theme.border }]}>
               <View style={styles.controlItem}>
                 <Text style={[styles.controlLabel, { color: theme.textMuted }]}>Port ID</Text>
@@ -491,41 +711,21 @@ export function SearchScreen({
                   </Text>
                 </View>
               </View>
-
-              <TouchableOpacity
-                onPress={() => loadPortView(browseOlt, browsePort)}
-                disabled={loadingPort}
-                style={[styles.reloadPortBtn, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }]}
-                accessibilityLabel="Refresh port list"
-              >
-                {loadingPort ? (
-                  <ActivityIndicator size="small" color={theme.primary} />
-                ) : (
-                  <Ionicons name="refresh" size={18} color={theme.primary} />
-                )}
-              </TouchableOpacity>
             </View>
 
             {loadingPort ? (
               <View style={styles.centerState}>
                 <ActivityIndicator size="large" color={theme.primary} />
                 <Text style={[styles.stateText, { color: theme.textMuted }]}>
-                  Loading OLT {browseOlt} • PON{browsePort} ONUs & RX levels...
+                  Loading OLT {browseOlt} • PON{browsePort}...
                 </Text>
               </View>
             ) : (
               <OnuTable
-                items={portOnus}
+                items={sortedPortOnus}
                 theme={theme}
-                onPressOnu={onSelectOnu}
-                onPressNotes={(item) =>
-                  setNoteTarget({
-                    olt_short: item.olt_short,
-                    onu_name: item.description,
-                    onu_id: item.onu_id,
-                    pon_port: item.pon_port,
-                  })
-                }
+                showRx={showRx}
+                onPressOnu={handleOpenOnu}
                 maxVisible={browseVisibleCount}
                 onShowMore={() => setBrowseVisibleCount((c) => c + 25)}
                 emptyText={`No ONUs found on OLT ${browseOlt} PON${browsePort}.`}
@@ -534,6 +734,68 @@ export function SearchScreen({
           </View>
         )}
       </ScrollView>
+
+      {/* OLT Status & Reconnect Popup (opened by dual-color circle) */}
+      <Modal
+        visible={statusModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setStatusModalVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={[styles.pickerDialog, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+            <View style={styles.pickerHeader}>
+              <Text style={[styles.pickerTitle, { color: theme.text }]}>OLT Status</Text>
+              <TouchableOpacity onPress={() => setStatusModalVisible(false)}>
+                <Ionicons name="close" size={22} color={theme.text} />
+              </TouchableOpacity>
+            </View>
+
+            {olts.length === 0 ? (
+              <Text style={{ color: theme.textMuted }}>No OLT status loaded yet.</Text>
+            ) : (
+              olts.map((o) => {
+                const bg = o.connected ? theme.successBg : theme.dangerBg;
+                const fg = o.connected ? theme.success : theme.danger;
+                return (
+                  <View
+                    key={o.olt_short}
+                    style={[styles.statusRow, { backgroundColor: bg, borderColor: fg }]}
+                  >
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text style={{ color: fg, fontSize: 15, fontWeight: "800" }}>
+                        OLT {o.olt_short} — {o.connected ? "Connected" : "Offline"}
+                      </Text>
+                      <Text style={{ color: theme.textMuted, fontSize: 11 }}>
+                        {o.configured_origin}
+                        {o.response_time_ms !== null ? ` • ${o.response_time_ms} ms` : ""}
+                      </Text>
+                      {o.error && <Text style={{ color: theme.danger, fontSize: 11 }}>{o.error}</Text>}
+                    </View>
+                  </View>
+                );
+              })
+            )}
+
+            <TouchableOpacity
+              onPress={handleReconnect}
+              disabled={loadingStatus}
+              style={[styles.reconnectFullBtn, { backgroundColor: theme.primary }]}
+            >
+              {loadingStatus ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <>
+                  <Ionicons name="refresh" size={18} color="#FFFFFF" />
+                  <Text style={{ color: "#FFFFFF", fontWeight: "700", fontSize: 14 }}>
+                    Reconnect OLTs
+                  </Text>
+                </>
+              )}
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
 
       {/* Port ID Picker Modal (1-8 for 200, 1-16 for 201) */}
       <Modal
@@ -558,10 +820,7 @@ export function SearchScreen({
                 return (
                   <TouchableOpacity
                     key={num}
-                    onPress={() => {
-                      setPortPickerVisible(false);
-                      setBrowsePort(num);
-                    }}
+                    onPress={() => handleSelectBrowsePort(num)}
                     style={[
                       styles.portTile,
                       {
@@ -580,17 +839,9 @@ export function SearchScreen({
           </View>
         </View>
       </Modal>
-
-      <NotesModal
-        visible={!!noteTarget}
-        target={noteTarget}
-        theme={theme}
-        onClose={() => setNoteTarget(null)}
-        onChanged={refreshCurrentListAfterNoteChange}
-      />
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   container: {
@@ -601,25 +852,19 @@ const styles = StyleSheet.create({
   header: {
     flexDirection: "row",
     alignItems: "center",
+    justifyContent: "space-between",
     gap: 8,
     marginBottom: 10,
   },
   title: {
-    fontSize: 21,
+    fontSize: 20,
     fontWeight: "800",
+    flex: 1,
   },
-  subtitle: {
-    fontSize: 12,
-    fontWeight: "500",
-  },
-  headerBtn: {
+  headerActions: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
-    height: 38,
-    paddingHorizontal: 10,
-    borderRadius: 10,
-    borderWidth: 1,
+    gap: 6,
   },
   iconBtn: {
     width: 38,
@@ -629,36 +874,20 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     alignItems: "center",
   },
-  scrollContent: {
-    gap: 11,
-    paddingBottom: 32,
-  },
-  offlineBanner: {
-    borderRadius: 12,
-    borderWidth: 1,
-    padding: 12,
-    gap: 8,
-  },
-  offlineTextWrap: {
+  dualCircle: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    overflow: "hidden",
     flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
   },
-  offlineText: {
-    fontSize: 13,
-    fontWeight: "600",
+  halfCircle: {
     flex: 1,
+    height: "100%",
   },
-  retryBtn: {
-    alignSelf: "flex-start",
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-    borderRadius: 8,
-  },
-  retryText: {
-    color: "#FFFFFF",
-    fontSize: 13,
-    fontWeight: "700",
+  scrollContent: {
+    gap: 10,
+    paddingBottom: 32,
   },
   searchRow: {
     flexDirection: "row",
@@ -692,7 +921,7 @@ const styles = StyleSheet.create({
     fontSize: 14,
   },
   recentWrap: {
-    gap: 6,
+    gap: 5,
   },
   sectionMicro: {
     fontSize: 11,
@@ -702,18 +931,46 @@ const styles = StyleSheet.create({
   },
   chipsRow: {
     flexDirection: "row",
-    flexWrap: "wrap",
     gap: 6,
+    paddingRight: 10,
   },
   chip: {
     borderRadius: 999,
     borderWidth: 1,
     paddingHorizontal: 10,
-    paddingVertical: 4,
+    paddingVertical: 5,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
   },
   chipText: {
     fontSize: 12,
-    fontWeight: "600",
+    fontWeight: "700",
+  },
+  toolsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  rxTogglePill: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingLeft: 12,
+    paddingRight: 4,
+    height: 36,
+    gap: 2,
+  },
+  sortBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    height: 36,
   },
   filterHeader: {
     flexDirection: "row",
@@ -766,14 +1023,6 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     alignItems: "center",
   },
-  reloadPortBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 9,
-    borderWidth: 1,
-    justifyContent: "center",
-    alignItems: "center",
-  },
   groupHeading: {
     flexDirection: "row",
     alignItems: "center",
@@ -813,7 +1062,7 @@ const styles = StyleSheet.create({
     borderRadius: 16,
     borderWidth: 1,
     padding: 16,
-    gap: 14,
+    gap: 12,
   },
   pickerHeader: {
     flexDirection: "row",
@@ -823,6 +1072,20 @@ const styles = StyleSheet.create({
   pickerTitle: {
     fontSize: 16,
     fontWeight: "800",
+  },
+  statusRow: {
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 12,
+  },
+  reconnectFullBtn: {
+    height: 44,
+    borderRadius: 10,
+    flexDirection: "row",
+    justifyContent: "center",
+    alignItems: "center",
+    gap: 8,
+    marginTop: 4,
   },
   portGrid: {
     flexDirection: "row",
