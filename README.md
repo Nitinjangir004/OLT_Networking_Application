@@ -46,11 +46,23 @@ application/
    ```powershell
    New-NetFirewallRule -DisplayName "Syrotech OLT API (LAN 8000)" -Direction Inbound -Protocol TCP -LocalPort 8000 -Action Allow -Profile Private
    ```
-6. Start the production API server:
+6. *(Optional)* Enable automatic public **HTTPS** URL with **ngrok**:
+   - In `backend\.env`, set:
+     ```env
+     NGROK_ENABLED=true
+     NGROK_AUTHTOKEN=<your token from https://dashboard.ngrok.com>
+     # Optional static domain so the URL stays the same across restarts:
+     NGROK_DOMAIN=
+     ```
+   - When the backend starts, it prints: `Ingress established at: https://...`
+   - Paste that `https://...` URL into the mobile app's **Server URL** field (works over mobile data too, and avoids Android cleartext HTTP restrictions!).
+   - Keep `APP_ADMIN_PASS` strong when exposing via ngrok.
+7. Start the production API server:
    ```powershell
    .\backend\start_prod.ps1
    ```
-7. Check liveness:
+   *(Or run `py .\backend\main.py` directly.)*
+8. Check liveness:
    ```powershell
    Invoke-RestMethod http://127.0.0.1:8000/api/health
    ```

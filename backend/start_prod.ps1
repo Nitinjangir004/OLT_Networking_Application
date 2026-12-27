@@ -10,8 +10,12 @@ if (-not (Test-Path $EnvFile)) {
 }
 
 $EnvContent = Get-Content $EnvFile -Raw
-if ($EnvContent -match "CHANGE_ME") {
+if ($EnvContent -match "CHANGE_ME_(?!NGROK)") {
     Write-Error "backend\.env still contains CHANGE_ME placeholder values. Replace them before starting production."
+    exit 1
+}
+if (($EnvContent -match "(?m)^\s*NGROK_ENABLED\s*=\s*(true|1|yes)\s*$") -and ($EnvContent -match "CHANGE_ME_NGROK")) {
+    Write-Error "NGROK_ENABLED=true but NGROK_AUTHTOKEN is still a placeholder in backend\.env."
     exit 1
 }
 

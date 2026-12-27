@@ -36,8 +36,41 @@ from olt_service import OltSessionManager, UpstreamOltError
 
 APP_ENV = os.getenv("APP_ENV", "production").strip().lower()
 ENABLE_DOCS = os.getenv("ENABLE_DOCS", "false").strip().lower() in {"1", "true", "yes"}
+NGROK_ENABLED = os.getenv("NGROK_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
+NGROK_DOMAIN = os.getenv("NGROK_DOMAIN", "").strip() or None
+PORT = int(os.getenv("PORT", "8000"))
 
 olt_manager = OltSessionManager()
+
+
+def _attach_ngrok_if_enabled(fastapi_app: FastAPI) -> None:
+    if not NGROK_ENABLED:
+        return
+
+    token = os.getenv("NGROK_AUTHTOKEN", "").strip()
+    if not token or token.upper().startswith(("CHANGE_ME", "YOUR_", "REPLACE_")):
+        raise RuntimeError(
+            "NGROK_ENABLED=true requires a valid NGROK_AUTHTOKEN in backend/.env."
+        )
+
+    # Validate secrets & OLT config BEFORE opening a public tunnel
+    validate_auth_config()
+    olt_manager.configure_from_env()
+
+    import ngrok_fastapi
+
+    ngrok_fastapi.attach(
+        fastapi_app,
+        ngrok_fastapi.Config(
+            port=PORT,
+            url=NGROK_DOMAIN,
+        ),
+    )
+    logger.info(
+        "ngrok tunnel attached for localhost:%d%s",
+        PORT,
+        f" (domain={NGROK_DOMAIN})" if NGROK_DOMAIN else " (default dev domain)",
+    )
 
 
 @asynccontextmanager
@@ -72,8 +105,10 @@ app.add_middleware(
     allow_origins=_cors_origins,
     allow_credentials=_cors_raw != "*",
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "ngrok-skip-browser-warning"],
 )
+
+_attach_ngrok_if_enabled(app)
 
 
 @app.middleware("http")
@@ -98,7 +133,13 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
 
 
 def _client_ip(request: Request) -> str:
-    return request.client.host if request.client else "unknown"
+    peer = request.client.host if request.client else "unknown"
+    # Trust X-Forwarded-For only from local loopback proxy (e.g., ngrok tunnel)
+    if peer in {"127.0.0.1", "::1"}:
+        forwarded = request.headers.get("x-forwarded-for", "").strip()
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+    return peer
 
 
 # ---------------------------------------------------------------------------
@@ -320,3 +361,10 @@ def reboot_onu(
     except UpstreamOltError as exc:
         logger.error("Upstream reboot error on olt=%s: %s", payload.olt_short, exc)
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    listen_host = os.getenv("HOST", "0.0.0.0").strip() or "0.0.0.0"
+    uvicorn.run(app, host=listen_host, port=PORT, server_header=False)

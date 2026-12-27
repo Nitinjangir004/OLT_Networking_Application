@@ -29,7 +29,10 @@ export function setCachedBaseUrl(url: string): void {
 
 const api = axios.create({
   timeout: 45000, // Accommodates 16-port scan + 10s failover per OLT
-  headers: { "Content-Type": "application/json" },
+  headers: {
+    "Content-Type": "application/json",
+    "ngrok-skip-browser-warning": "true",
+  },
 });
 
 api.interceptors.request.use(async (config) => {
