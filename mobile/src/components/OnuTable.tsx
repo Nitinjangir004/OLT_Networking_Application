@@ -94,33 +94,34 @@ export function OnuTable({
               <Text style={[styles.cell, styles.colStatus, { color: statusColor, fontWeight: "700" }]}>
                 {item.status || "?"}
               </Text>
-              <View style={styles.descCell}>
-                <Text style={[styles.cell, { color: theme.text, fontWeight: "800", flexShrink: 1 }]}>
-                  {item.description}
-                </Text>
-                {deactivated && (
-                  <Ionicons
-                    name="pause-circle"
-                    size={15}
-                    color={theme.warning}
-                    accessibilityLabel="Deactivated ONU"
-                  />
-                )}
-              </View>
-              {showRx && (
-                <Text
-                  style={[
-                    styles.cell,
-                    styles.colRx,
-                    {
-                      color: item.rx_dbm !== null ? health.color : theme.textMuted,
-                      fontWeight: "700",
-                      textAlign: "right",
-                    },
-                  ]}
-                >
-                  {formatShortRx(item.rx_optical_level, item.rx_dbm)}
-                </Text>
+              <Text style={[styles.cell, styles.colDesc, { color: theme.text, fontWeight: "800" }]}>
+                {item.description}
+              </Text>
+              {(showRx || deactivated) && (
+                <View style={showRx ? styles.rxCellWrap : styles.deactOnlyWrap}>
+                  {deactivated && (
+                    <Ionicons
+                      name="pause-circle"
+                      size={20}
+                      color={theme.warning}
+                      accessibilityLabel="Deactivated ONU"
+                    />
+                  )}
+                  {showRx && (
+                    <Text
+                      style={[
+                        styles.cell,
+                        {
+                          color: item.rx_dbm !== null ? health.color : theme.textMuted,
+                          fontWeight: "700",
+                          textAlign: "right",
+                        },
+                      ]}
+                    >
+                      {formatShortRx(item.rx_optical_level, item.rx_dbm)}
+                    </Text>
+                  )}
+                </View>
               )}
             </TouchableOpacity>
           );
@@ -188,7 +189,19 @@ const styles = StyleSheet.create({
     gap: 5,
   },
   colRx: {
-    width: "17%",
+    width: "22%",
+  },
+  rxCellWrap: {
+    width: "22%",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: 5,
+  },
+  deactOnlyWrap: {
+    alignItems: "center",
+    justifyContent: "flex-end",
+    marginLeft: 4,
   },
   emptyBox: {
     padding: 18,
