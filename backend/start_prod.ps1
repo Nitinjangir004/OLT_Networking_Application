@@ -14,7 +14,8 @@ if ($EnvContent -match "CHANGE_ME_(?!NGROK)") {
     Write-Error "backend\.env still contains CHANGE_ME placeholder values. Replace them before starting production."
     exit 1
 }
-if (($EnvContent -match "(?m)^\s*NGROK_ENABLED\s*=\s*(true|1|yes)\s*$") -and ($EnvContent -match "CHANGE_ME_NGROK")) {
+$NgrokEnabled = $EnvContent -match "(?m)^\s*NGROK_ENABLED\s*=\s*(true|1|yes)\s*$"
+if ($NgrokEnabled -and ($EnvContent -match "CHANGE_ME_NGROK")) {
     Write-Error "NGROK_ENABLED=true but NGROK_AUTHTOKEN is still a placeholder in backend\.env."
     exit 1
 }
@@ -28,5 +29,30 @@ foreach ($line in Get-Content $EnvFile) {
 }
 
 Set-Location $BackendDir
-Write-Host "Starting Syrotech OLT Manager API (production) on http://${ListenHost}:${ListenPort} ..."
-py -m uvicorn main:app --host $ListenHost --port $ListenPort --no-server-header
+
+# Wait briefly for internet/DNS on PC boot before launching ngrok
+if ($NgrokEnabled) {
+    Write-Host "Checking internet connection for ngrok ..."
+    for ($i = 1; $i -le 12; $i++) {
+        try {
+            $null = [System.Net.Dns]::GetHostAddresses("connect.ngrok-agent.com")
+            Write-Host "Network ready."
+            break
+        } catch {
+            Write-Host "Waiting for network ($i/12) ..."
+            Start-Sleep -Seconds 5
+        }
+    }
+}
+
+# Auto-restart loop if uvicorn/ngrok drops unexpectedly (use stop_prod.bat or Ctrl+C to stop)
+while ($true) {
+    Write-Host "Starting Syrotech OLT Manager API (production) on http://${ListenHost}:${ListenPort} ..."
+    py -m uvicorn main:app --host $ListenHost --port $ListenPort --no-server-header
+    $code = $LASTEXITCODE
+    if ($code -eq 0 -or $code -eq 130) {
+        break
+    }
+    Write-Host "Server exited (code $code). Retrying in 10 seconds ... (Ctrl+C or stop_prod.bat to stop)"
+    Start-Sleep -Seconds 10
+}
