@@ -91,10 +91,51 @@ export function WifiCard({ entries, oltShort, configHref, theme, onUpdated }: Pr
     }
   }
 
-  // Only display SSIDs that have BOTH a non-empty Wi-Fi Name and Shared Key
-  const configuredEntries = entries.filter(
+  // Only display SSIDs with BOTH non-empty Name & Shared Key.
+  // Normalize labels & bands: 5G (WIFI0, blue) and 4G (WIFI1, emerald/green).
+  const nonEmptyEntries = entries.filter(
     (w) => (w.name || "").trim().length > 0 && (w.shared_key || "").trim().length > 0
   );
+
+  const configuredEntries = nonEmptyEntries.map((w, idx) => {
+    const upperSsid = (w.ssid || "").trim().toUpperCase();
+    const upperBand = (w.band || "").trim().toUpperCase();
+
+    // If only one Wi-Fi is present, it is always 5G / SSID1(WIFI0)
+    if (nonEmptyEntries.length === 1) {
+      return {
+        ...w,
+        ssid: upperSsid.includes("WIFI1") || upperSsid.includes("WIFI0") ? w.ssid : "SSID1(WIFI0)",
+        band: "5G",
+      };
+    }
+
+    // Handle duplicate SSID1(WIFI0) returned by OLT stale selected option: 1st = 5G, 2nd = 4G
+    const allSameWifi0 =
+      nonEmptyEntries.length === 2 &&
+      (nonEmptyEntries[0].ssid || "").trim().toUpperCase() ===
+        (nonEmptyEntries[1].ssid || "").trim().toUpperCase() &&
+      upperSsid.includes("WIFI0");
+
+    if (allSameWifi0) {
+      return {
+        ...w,
+        ssid: idx === 0 ? "SSID1(WIFI0)" : "SSID1(WIFI1)",
+        band: idx === 0 ? "5G" : "4G",
+      };
+    }
+
+    const is4g =
+      upperSsid.includes("WIFI1") ||
+      upperBand === "4G" ||
+      upperBand === "2.4GHZ" ||
+      upperBand.includes("2.4");
+
+    return {
+      ...w,
+      band: is4g ? "4G" : "5G",
+    };
+  });
 
   return (
     <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
@@ -124,7 +165,7 @@ export function WifiCard({ entries, oltShort, configHref, theme, onUpdated }: Pr
                       style={[
                         styles.bandPill,
                         {
-                          backgroundColor: bandLabel === "5GHz" ? theme.primary : theme.successBg,
+                          backgroundColor: bandLabel === "5G" ? theme.primary : "#059669",
                         },
                       ]}
                     >
@@ -132,7 +173,7 @@ export function WifiCard({ entries, oltShort, configHref, theme, onUpdated }: Pr
                         style={{
                           fontSize: 10,
                           fontWeight: "800",
-                          color: bandLabel === "5GHz" ? "#FFFFFF" : theme.success,
+                          color: "#FFFFFF",
                         }}
                       >
                         {bandLabel}

@@ -112,6 +112,47 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
   const portCacheRef = useRef<Record<string, CachedPortData>>({});
   const lastStatusKeyRef = useRef<number>(-1);
 
+  const markAllOffline = useCallback((reason: string) => {
+    setOlts((prev) => {
+      if (prev.length === 0) {
+        return [
+          {
+            olt_short: "200",
+            configured_origin: "",
+            active_origin: null,
+            connected: false,
+            response_time_ms: null,
+            error: reason,
+          },
+          {
+            olt_short: "201",
+            configured_origin: "",
+            active_origin: null,
+            connected: false,
+            response_time_ms: null,
+            error: reason,
+          },
+        ];
+      }
+      return prev.map((o) => ({
+        ...o,
+        connected: false,
+        response_time_ms: null,
+        error: reason,
+      }));
+    });
+  }, []);
+
+  const isServerUnreachableError = useCallback((err: unknown): boolean => {
+    if (err && typeof err === "object") {
+      const e = err as { response?: { status?: number }; code?: string };
+      if (!e.response) return true;
+      if (e.code === "ECONNABORTED") return true;
+      if (e.response.status === 503) return true;
+    }
+    return false;
+  }, []);
+
   const fetchStatus = useCallback(async (showToast = false) => {
     setLoadingStatus(true);
     try {
@@ -124,11 +165,17 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
         Toast.show({ type: "error", text1: "Both OLTs offline", text2: "Tap status circle to reconnect" });
       }
     } catch (err) {
-      Toast.show({ type: "error", text1: "Status check failed", text2: extractApiError(err) });
+      const msg = extractApiError(err);
+      if (isServerUnreachableError(err)) {
+        markAllOffline("API server unreachable");
+      }
+      if (showToast) {
+        Toast.show({ type: "error", text1: "Status check failed", text2: msg });
+      }
     } finally {
       setLoadingStatus(false);
     }
-  }, []);
+  }, [isServerUnreachableError, markAllOffline]);
 
   const populateRxForOltItems = useCallback(
     async (oltShort: string, items: OnuMatch[]): Promise<Record<string, { rx_optical_level: string; rx_dbm: number | null }>> => {
@@ -189,6 +236,9 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
           setPortOnus([]);
           setOnuCountLabel("—");
         }
+        if (isServerUnreachableError(err)) {
+          markAllOffline("API server unreachable");
+        }
         Toast.show({
           type: "error",
           text1: `OLT ${olt} PON${ponid} load failed`,
@@ -198,7 +248,7 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
         setLoadingPort(false);
       }
     },
-    [showRx]
+    [showRx, isServerUnreachableError, markAllOffline]
   );
 
   // Initial load + explicit server URL / login refresh only
@@ -283,12 +333,15 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
         });
       } catch (err) {
         setGroups([]);
+        if (isServerUnreachableError(err)) {
+          markAllOffline("API server unreachable");
+        }
         Toast.show({ type: "error", text1: "Search failed", text2: extractApiError(err) });
       } finally {
         setSearching(false);
       }
     },
-    [query, showRx]
+    [query, showRx, isServerUnreachableError, markAllOffline]
   );
 
   async function handleReconnect() {
@@ -308,6 +361,9 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
         Toast.show({ type: "success", text1: "Both OLTs connected" });
       }
     } catch (err) {
+      if (isServerUnreachableError(err)) {
+        markAllOffline("API server unreachable");
+      }
       Toast.show({ type: "error", text1: "Reconnect failed", text2: extractApiError(err) });
     } finally {
       setLoadingStatus(false);
@@ -409,7 +465,10 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
           </TouchableOpacity>
 
           <TouchableOpacity
-            onPress={() => setStatusModalVisible(true)}
+            onPress={() => {
+              setStatusModalVisible(true);
+              fetchStatus(false);
+            }}
             style={[styles.iconBtn, { backgroundColor: theme.surface, borderColor: theme.border }]}
             accessibilityLabel="OLT connection status"
           >

@@ -208,17 +208,18 @@ def _extract_onu_count_from_page(html: str) -> str | None:
 def _infer_wifi_band(label: str) -> str | None:
     upper = (label or "").upper()
     if "WIFI0" in upper or "5G" in upper:
-        return "5GHz"
-    if "WIFI1" in upper or "2.4G" in upper or "24G" in upper:
-        return "2.4GHz"
+        return "5G"
+    if "WIFI1" in upper or "2.4G" in upper or "24G" in upper or "4G" in upper:
+        return "4G"
     return None
 
 
 def _select_and_label_wifi_ssids(raw_entries: list[dict[str, str]]) -> list[dict[str, str]]:
     """Per user rule:
     - Only keep SSIDs where BOTH Name and Shared Key are non-empty.
-    - Plain labels (e.g. SSID1, SSID2 without WIFI0/WIFI1) -> show ONLY the first configured one.
-    - Band-tagged labels (e.g. SSID1(WIFI0), SSID1(WIFI1)) -> show ALL configured ones with band badges.
+    - If only 1 configured SSID is present -> always 5G / SSID1(WIFI0).
+    - If 2 entries have duplicate SSID1(WIFI0) labels -> 1st is SSID1(WIFI0) (5G), 2nd is SSID1(WIFI1) (4G).
+    - Band badges use '5G' (WIFI0) and '4G' (WIFI1).
     """
     if not raw_entries:
         return []
@@ -236,24 +237,51 @@ def _select_and_label_wifi_ssids(raw_entries: list[dict[str, str]]) -> list[dict
         first = non_empty[0]
         return [
             {
-                "ssid": str(first.get("SSID") or ""),
+                "ssid": str(first.get("SSID") or "SSID1(WIFI0)"),
                 "ssid_value": str(first.get("_ssid_value") or ""),
-                "band": "",
+                "band": "5G",
                 "name": str(first.get("Name") or "").strip(),
                 "shared_key": str(first.get("Shared Key") or "").strip(),
             }
         ]
 
-    return [
-        {
-            "ssid": str(e.get("SSID") or ""),
-            "ssid_value": str(e.get("_ssid_value") or ""),
-            "band": _infer_wifi_band(str(e.get("SSID") or "")) or "",
-            "name": str(e.get("Name") or "").strip(),
-            "shared_key": str(e.get("Shared Key") or "").strip(),
-        }
-        for e in non_empty
-    ]
+    # Single configured SSID -> always 5G
+    if len(non_empty) == 1:
+        only = non_empty[0]
+        label = str(only.get("SSID") or "SSID1(WIFI0)").strip()
+        if "WIFI1" not in label.upper() and "WIFI0" not in label.upper():
+            label = "SSID1(WIFI0)"
+        return [
+            {
+                "ssid": label,
+                "ssid_value": str(only.get("_ssid_value") or ""),
+                "band": "5G",
+                "name": str(only.get("Name") or "").strip(),
+                "shared_key": str(only.get("Shared Key") or "").strip(),
+            }
+        ]
+
+    # Fix duplicate SSID1(WIFI0) labels produced when OLT HTML keeps stale selected option
+    labels_upper = [str(e.get("SSID") or "").strip().upper() for e in non_empty]
+    all_same_wifi0 = len(non_empty) == 2 and labels_upper[0] == labels_upper[1] and "WIFI0" in labels_upper[0]
+
+    result: list[dict[str, str]] = []
+    for idx, e in enumerate(non_empty):
+        label = str(e.get("SSID") or "").strip()
+        band = _infer_wifi_band(label) or ("5G" if idx == 0 else "4G")
+        if all_same_wifi0:
+            label = "SSID1(WIFI0)" if idx == 0 else "SSID1(WIFI1)"
+            band = "5G" if idx == 0 else "4G"
+        result.append(
+            {
+                "ssid": label,
+                "ssid_value": str(e.get("_ssid_value") or ""),
+                "band": band,
+                "name": str(e.get("Name") or "").strip(),
+                "shared_key": str(e.get("Shared Key") or "").strip(),
+            }
+        )
+    return result
 
 
 def _extract_js_wifi_candidates(html: str, options: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -439,6 +467,9 @@ def _fetch_all_wifi_ssids_readonly(
                     ):
                         working_url = base_url
                         working_param = param
+                        # Always trust the requested dropdown option label/value over stale selected attr
+                        parsed["SSID"] = probe_opt["label"]
+                        parsed["_ssid_value"] = probe_opt["value"]
                         results_by_val[probe_opt["value"]] = parsed
                         break
                 except RequestException:
@@ -459,6 +490,8 @@ def _fetch_all_wifi_ssids_readonly(
                     continue
                 parsed = olt_v6.parse_current_wifi_ssid(BeautifulSoup(resp.text, "html.parser"))
                 if parsed:
+                    parsed["SSID"] = opt["label"]
+                    parsed["_ssid_value"] = opt["value"]
                     results_by_val[opt["value"]] = parsed
             except RequestException:
                 continue
