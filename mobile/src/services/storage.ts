@@ -100,12 +100,11 @@ export async function addRecentOnu(onu: OnuMatch): Promise<OnuMatch[]> {
   const next = [
     onu,
     ...current.filter((item) => `${item.olt_short}:${item.onu_id}`.toLowerCase() !== key),
-  ].slice(0, 6);
+  ].slice(0, 12);
   try {
     await setItem(KEYS.recentOnus, JSON.stringify(next));
   } catch {
-    // If SecureStore hits size limit, trim to 4 items
-    await setItem(KEYS.recentOnus, JSON.stringify(next.slice(0, 4)));
+    await setItem(KEYS.recentOnus, JSON.stringify(next.slice(0, 6)));
   }
   return next;
 }

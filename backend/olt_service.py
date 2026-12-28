@@ -215,51 +215,36 @@ def _infer_wifi_band(label: str) -> str | None:
 
 
 def _select_and_label_wifi_ssids(raw_entries: list[dict[str, str]]) -> list[dict[str, str]]:
-    """Return ONLY the first WIFI0 (5GHz) and first WIFI1 (2.4GHz) SSIDs when band-tagged."""
+    """Per user rule:
+    - Plain labels (e.g. SSID1, SSID2 without WIFI0/WIFI1) -> show ONLY the first one.
+    - Band-tagged labels (e.g. SSID1(WIFI0), SSID1(WIFI1)) -> show ALL with band badges.
+    """
     if not raw_entries:
         return []
 
     has_band_tags = any(_infer_wifi_band(e.get("SSID", "")) is not None for e in raw_entries)
     if not has_band_tags:
+        first = raw_entries[0]
         return [
             {
-                "ssid": str(e.get("SSID") or ""),
+                "ssid": str(first.get("SSID") or ""),
+                "ssid_value": str(first.get("_ssid_value") or ""),
                 "band": "",
-                "name": str(e.get("Name") or ""),
-                "shared_key": str(e.get("Shared Key") or ""),
+                "name": str(first.get("Name") or ""),
+                "shared_key": str(first.get("Shared Key") or ""),
             }
-            for e in raw_entries
         ]
 
-    picked_5g: dict[str, str] | None = None
-    picked_24g: dict[str, str] | None = None
-    extras: list[dict[str, str]] = []
-
-    for e in raw_entries:
-        label = str(e.get("SSID") or "")
-        band = _infer_wifi_band(label)
-        item = {
-            "ssid": label,
-            "band": band or "",
+    return [
+        {
+            "ssid": str(e.get("SSID") or ""),
+            "ssid_value": str(e.get("_ssid_value") or ""),
+            "band": _infer_wifi_band(str(e.get("SSID") or "")) or "",
             "name": str(e.get("Name") or ""),
             "shared_key": str(e.get("Shared Key") or ""),
         }
-        if band == "5GHz":
-            if picked_5g is None:
-                picked_5g = item
-        elif band == "2.4GHz":
-            if picked_24g is None:
-                picked_24g = item
-        else:
-            extras.append(item)
-
-    ordered: list[dict[str, str]] = []
-    if picked_5g:
-        ordered.append(picked_5g)
-    if picked_24g:
-        ordered.append(picked_24g)
-    ordered.extend(extras)
-    return ordered
+        for e in raw_entries
+    ]
 
 
 def _extract_js_wifi_candidates(html: str, options: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -389,25 +374,18 @@ def _fetch_all_wifi_ssids_readonly(
                             item[k] = v
         return js_ssids, None
 
-    # 2) Prioritize fetching the FIRST WIFI0 and FIRST WIFI1 (e.g. SSID5(WIFI1)!)
+    # 2) Check if labels are band-tagged (WIFI0/WIFI1) or plain (SSID1, SSID2...)
     first_val = first_ssid["_ssid_value"] if first_ssid else options[0]["value"]
-    first_band = _infer_wifi_band(first_ssid["SSID"]) if first_ssid else _infer_wifi_band(options[0]["label"])
     results_by_val: dict[str, dict[str, str]] = {}
     if first_ssid:
         results_by_val[first_val] = first_ssid
 
-    # Pick the target options we actually need (skip redundant SSIDs on the same band!)
-    target_opts: list[dict[str, str]] = []
-    if first_band == "5GHz":
-        other_band_opt = next((o for o in options if _infer_wifi_band(o["label"]) == "2.4GHz"), None)
-        if other_band_opt:
-            target_opts.append(other_band_opt)
-    elif first_band == "2.4GHz":
-        other_band_opt = next((o for o in options if _infer_wifi_band(o["label"]) == "5GHz"), None)
-        if other_band_opt:
-            target_opts.append(other_band_opt)
-    else:
-        target_opts.extend([o for o in options if o["value"] != first_val])
+    has_band_tags = any(_infer_wifi_band(o["label"]) is not None for o in options)
+    if not has_band_tags:
+        # User only wants the first SSID when labels are plain (e.g. SSID1 without WIFI0/WIFI1)
+        return ([first_ssid] if first_ssid else []), None
+
+    target_opts = [o for o in options if o["value"] != first_val]
 
     # Build candidate GET query parameter names (including from onchange scripts)
     candidate_params = list(olt_v6.detect_ssid_query_param(initial_html, ssid_select))
@@ -537,20 +515,20 @@ def validate_onu_action_href(action: str, action_href: str) -> str:
         return f"{olt_v6.ONU_LIST_FILENAME}?who=1&ponid={ponid}&onuid={onuid}"
 
     if act == "deactivate":
-        if who_vals != ["21"]:
-            raise ValueError("Invalid deactivate action parameters (expected who=21).")
-        authmode = params.get("authmode", ["0"])
-        if authmode != ["0"]:
+        if not who_vals or who_vals[0] in {"0", "1"} or not who_vals[0].isdigit():
+            raise ValueError(f"Invalid deactivate action parameters (who={who_vals}).")
+        if "authmode" in params and params["authmode"] != ["0"]:
             raise ValueError("Invalid authmode for deactivate (expected 0).")
-        return f"{olt_v6.ONU_LIST_FILENAME}?who=21&ponid={ponid}&onuid={onuid}&authmode=0"
+        # Preserve exact validated query string from the OLT row
+        return cleaned
 
     if act == "activate":
-        if who_vals != ["21"]:
-            raise ValueError("Invalid activate action parameters (expected who=21).")
-        authmode = params.get("authmode", ["1"])
-        if authmode != ["1"]:
+        if not who_vals or who_vals[0] in {"0", "1"} or not who_vals[0].isdigit():
+            raise ValueError(f"Invalid activate action parameters (who={who_vals}).")
+        if "authmode" in params and params["authmode"] != ["1"]:
             raise ValueError("Invalid authmode for activate (expected 1).")
-        return f"{olt_v6.ONU_LIST_FILENAME}?who=21&ponid={ponid}&onuid={onuid}&authmode=1"
+        # Preserve exact validated query string from the OLT row (supports firmware variations like who=20/21/22)
+        return cleaned
 
     if act == "delete":
         if who_vals != ["0"]:
@@ -1181,10 +1159,19 @@ class OltSessionManager:
             if config_href
             else None
         )
-        safe_reboot = validate_onu_action_href("reboot", reboot_href) if reboot_href else None
-        safe_deactivate = validate_onu_action_href("deactivate", deactivate_href) if deactivate_href else None
-        safe_activate = validate_onu_action_href("activate", activate_href) if activate_href else None
-        safe_delete = validate_onu_action_href("delete", delete_href) if delete_href else None
+        def _safe_action_href(act: str, raw: str | None) -> str | None:
+            if not raw:
+                return None
+            try:
+                return validate_onu_action_href(act, raw)
+            except ValueError as exc:
+                logger.warning("Skipping unrecognized %s href on OLT %s: %s", act, olt_short, exc)
+                return None
+
+        safe_reboot = _safe_action_href("reboot", reboot_href)
+        safe_deactivate = _safe_action_href("deactivate", deactivate_href)
+        safe_activate = _safe_action_href("activate", activate_href)
+        safe_delete = _safe_action_href("delete", delete_href)
 
         def fetch_once() -> dict[str, Any]:
             client = self._ensure_client(entry)
@@ -1343,6 +1330,7 @@ class OltSessionManager:
                 "deactivate_href": safe_deactivate,
                 "activate_href": safe_activate,
                 "delete_href": safe_delete,
+                "config_href": safe_config,
                 "warnings": notes,
             }
 
@@ -1439,6 +1427,151 @@ class OltSessionManager:
                 "success": True,
                 "action": action.strip().lower(),
                 "olt_short": entry.short_name,
+                "message": msg,
+                "alert_text": alert_text,
+            }
+
+        try:
+            return execute_once()
+        except SessionExpiredError:
+            self._ensure_client(entry, force_reconnect=True)
+            return execute_once()
+
+    def update_wifi_ssid(
+        self,
+        olt_short: str,
+        *,
+        config_href: str,
+        ssid_label: str,
+        ssid_value: str | None,
+        new_name: str,
+        new_shared_key: str,
+    ) -> dict[str, Any]:
+        """Update Wi-Fi SSID Name and Shared Key on the Syrotech OLT (explicit user action)."""
+        entry = self._get_entry_or_raise(olt_short)
+        safe_config = validate_safe_relative_href(config_href, {"onuconfigsrv.html"})
+
+        cleaned_name = new_name.strip()
+        if not cleaned_name or len(cleaned_name) > 32:
+            raise ValueError("Wi-Fi Name must be between 1 and 32 characters.")
+        if new_shared_key and (len(new_shared_key) < 8 or len(new_shared_key) > 63):
+            raise ValueError("Wi-Fi Shared Key must be 8–63 characters (or empty for open).")
+
+        def find_wifi_submit(form: Tag) -> Tag | None:
+            for ctrl in form.find_all(["input", "button"]):
+                if ctrl.name == "input":
+                    kind = str(ctrl.get("type", "text")).lower()
+                    val = olt_v6.clean_text(str(ctrl.get("value", ""))).casefold()
+                    if kind in {"submit", "button"} and val in {"commit", "submit", "apply", "save", "ok", "set"}:
+                        return ctrl
+                else:
+                    val = olt_v6.clean_text(ctrl.get_text(" ", strip=True)).casefold()
+                    if val in {"commit", "submit", "apply", "save", "ok", "set"}:
+                        return ctrl
+            return None
+
+        def execute_once() -> dict[str, Any]:
+            client = self._ensure_client(entry)
+            config_url = urljoin(client.list_url, safe_config)
+            try:
+                with entry.lock:
+                    cfg_resp = olt_v6.request_page(
+                        client.session, "GET", config_url, headers={"Referer": client.list_url}
+                    )
+                    if _is_session_lost_html(cfg_resp.text):
+                        raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
+
+                    wifi_url = olt_v6.find_tab_url(cfg_resp.text, cfg_resp.url, "WIFI")
+                    if not wifi_url:
+                        raise UpstreamOltError("Could not find Wi-Fi tab on ONU Config page.")
+
+                    wifi_resp = olt_v6.request_page(
+                        client.session, "GET", wifi_url, headers={"Referer": cfg_resp.url}
+                    )
+                    if _is_session_lost_html(wifi_resp.text):
+                        raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
+
+                    soup = BeautifulSoup(wifi_resp.text, "html.parser")
+                    ssid_select, container = olt_v6.find_wifi_ssid_container(soup)
+                    if not isinstance(ssid_select, Tag) or container is None:
+                        raise UpstreamOltError("Could not locate Wi-Fi SSID form on this ONU.")
+
+                    # Optionally fetch target SSID page first if firmware switches by GET
+                    target_val = (ssid_value or "").strip()
+                    matched_opt = None
+                    for opt in ssid_select.find_all("option"):
+                        opt_label = olt_v6.clean_text(opt.get_text(" ", strip=True))
+                        opt_val = str(opt.get("value", opt_label))
+                        if (target_val and opt_val == target_val) or (
+                            ssid_label and opt_label.casefold() == ssid_label.strip().casefold()
+                        ):
+                            matched_opt = (opt_val, opt_label)
+                            break
+                    if matched_opt is None:
+                        raise ValueError(f"SSID '{ssid_label or ssid_value}' not found on this ONU.")
+
+                    form = container if isinstance(container, Tag) and container.name == "form" else ssid_select.find_parent("form")
+                    if not isinstance(form, Tag):
+                        raise UpstreamOltError("Wi-Fi SSID controls are not inside an editable form.")
+
+                    name_input = olt_v6.labeled_control(form, "Name", ("input",))
+                    key_input = olt_v6.labeled_control(form, "Shared Key", ("input",))
+                    if not isinstance(key_input, Tag):
+                        key_input = form.find("input", attrs={"type": re.compile(r"^password$", re.I)})
+
+                    overrides: dict[str, str] = {}
+                    if ssid_select.get("name"):
+                        overrides[str(ssid_select.get("name"))] = matched_opt[0]
+                    if isinstance(name_input, Tag) and name_input.get("name"):
+                        overrides[str(name_input.get("name"))] = cleaned_name
+                    else:
+                        raise UpstreamOltError("Could not find Wi-Fi Name input field name.")
+                    if isinstance(key_input, Tag) and key_input.get("name"):
+                        overrides[str(key_input.get("name"))] = new_shared_key
+
+                    submit_ctrl = find_wifi_submit(form)
+                    who_val = olt_v6.extract_whichfun_value(submit_ctrl)
+                    if who_val is not None:
+                        overrides["who"] = who_val
+
+                    payload = olt_v6.form_payload(form, overrides, submit_ctrl)
+                    action_url = urljoin(wifi_resp.url, str(form.get("action") or wifi_resp.url))
+
+                    # Enforce same-origin target before submitting
+                    base_origin = urlsplit(client.origin)
+                    target_origin = urlsplit(action_url)
+                    if (target_origin.scheme, target_origin.netloc) != (base_origin.scheme, base_origin.netloc):
+                        raise ValueError("Refused cross-origin Wi-Fi form action.")
+
+                    method = str(form.get("method", "post")).lower()
+                    headers = {"Referer": wifi_resp.url}
+                    if method == "get":
+                        submit_resp = olt_v6.request_page(
+                            client.session, "GET", action_url, params=payload, headers=headers
+                        )
+                    else:
+                        submit_resp = olt_v6.request_page(
+                            client.session, "POST", action_url, data=payload, headers=headers
+                        )
+
+                    if _is_session_lost_html(submit_resp.text):
+                        raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
+
+                    alert_match = re.search(r"""alert\s*\(\s*['"]([^'"]+)['"]\s*\)""", submit_resp.text, re.I)
+                    alert_text = alert_match.group(1) if alert_match else None
+            except RequestException as exc:
+                raise UpstreamOltError(
+                    f"Failed updating Wi-Fi on OLT {entry.short_name}: {exc}"
+                ) from exc
+
+            msg = f"Wi-Fi '{matched_opt[1]}' updated on OLT {entry.short_name}."
+            if alert_text:
+                msg = f"{msg} OLT Response: {alert_text}"
+            return {
+                "success": True,
+                "olt_short": entry.short_name,
+                "ssid": matched_opt[1],
+                "name": cleaned_name,
                 "message": msg,
                 "alert_text": alert_text,
             }

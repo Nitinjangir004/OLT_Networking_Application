@@ -99,9 +99,19 @@ export interface WanEntry {
 
 export interface WifiEntry {
   ssid: string;
+  ssid_value?: string;
   band?: string;
   name: string;
   shared_key: string;
+}
+
+export interface WifiUpdateResponse {
+  success: boolean;
+  olt_short: string;
+  ssid: string;
+  name: string;
+  message: string;
+  alert_text: string | null;
 }
 
 export interface OnuDetails {
@@ -126,6 +136,7 @@ export interface OnuDetails {
   deactivate_href?: string | null;
   activate_href?: string | null;
   delete_href?: string | null;
+  config_href?: string | null;
   warnings: string[];
 }
 

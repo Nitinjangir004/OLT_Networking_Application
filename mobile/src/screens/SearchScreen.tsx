@@ -90,8 +90,9 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
   const [warnings, setWarnings] = useState<string[]>([]);
   const [visiblePerGroup, setVisiblePerGroup] = useState<Record<string, number>>({});
 
-  // Recently viewed ONUs (not search strings!)
+  // Recently viewed ONUs (show 3 + "More" modal for all)
   const [recentOnus, setRecentOnus] = useState<OnuMatch[]>([]);
+  const [recentModalVisible, setRecentModalVisible] = useState(false);
 
   // RX Toggle (OFF by default for low latency) + Sort Toggles
   const [showRx, setShowRx] = useState(false);
@@ -107,7 +108,6 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
   const [onuCountLabel, setOnuCountLabel] = useState<string>("—");
   const [portOnus, setPortOnus] = useState<OnuMatch[]>([]);
   const [loadingPort, setLoadingPort] = useState(false);
-  const [browseVisibleCount, setBrowseVisibleCount] = useState<number>(20);
 
   const portCacheRef = useRef<Record<string, CachedPortData>>({});
   const lastStatusKeyRef = useRef<number>(-1);
@@ -168,12 +168,10 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
         setPortTotalCount(cached.totalPorts);
         setOnuCountLabel(cached.onuCount);
         setPortOnus(cached.onus);
-        setBrowseVisibleCount(20);
         return;
       }
 
       setLoadingPort(true);
-      setBrowseVisibleCount(20);
       try {
         const data = await getPortOnus(olt, ponid, showRx);
         const total = data.total_ports || DEFAULT_PORT_COUNT[olt] || 8;
@@ -490,18 +488,18 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
           </TouchableOpacity>
         </View>
 
-        {/* Recent Viewed ONUs */}
+        {/* Recent Viewed ONUs: Show 3 + "More" modal button */}
         {recentOnus.length > 0 && (
           <View style={styles.recentWrap}>
             <Text style={[styles.sectionMicro, { color: theme.textMuted }]}>Recent</Text>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipsRow}>
-              {recentOnus.map((item) => (
+            <View style={styles.chipsWrap}>
+              {recentOnus.slice(0, 3).map((item) => (
                 <TouchableOpacity
                   key={`${item.olt_short}-${item.onu_id}`}
                   onPress={() => handleOpenOnu(item)}
                   style={[styles.chip, { backgroundColor: theme.surface, borderColor: theme.border }]}
                 >
-                  <Text style={[styles.chipText, { color: theme.text }]}>
+                  <Text style={[styles.chipText, { color: theme.text }]} numberOfLines={1}>
                     {item.description}
                   </Text>
                   <Text style={{ fontSize: 10, fontWeight: "700", color: theme.textMuted }}>
@@ -509,7 +507,17 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
                   </Text>
                 </TouchableOpacity>
               ))}
-            </ScrollView>
+              {recentOnus.length > 3 && (
+                <TouchableOpacity
+                  onPress={() => setRecentModalVisible(true)}
+                  style={[styles.moreChip, { backgroundColor: theme.surfaceAlt, borderColor: theme.primary }]}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: "700", color: theme.primary }}>
+                    More ({recentOnus.length - 3})
+                  </Text>
+                </TouchableOpacity>
+              )}
+            </View>
           </View>
         )}
 
@@ -669,47 +677,43 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
             )}
           </View>
         ) : (
-          /* MODE B: BEFORE SEARCH (One OLT at a time + Port ID + ONU Count) */
-          <View style={{ gap: 11 }}>
-            <View style={[styles.segmentBar, { backgroundColor: theme.surface, borderColor: theme.border }]}>
-              {(["200", "201"] as const).map((oltKey) => {
-                const active = browseOlt === oltKey;
-                const portsLabel = oltKey === "200" ? "8 PON" : "16 PON";
-                return (
-                  <TouchableOpacity
-                    key={oltKey}
-                    onPress={() => handleSelectBrowseOlt(oltKey)}
-                    style={[styles.segmentBtn, { backgroundColor: active ? theme.primary : "transparent" }]}
-                  >
-                    <Text style={{ color: active ? "#FFFFFF" : theme.text, fontWeight: "800", fontSize: 13 }}>
-                      {oltKey} ({portsLabel})
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-
-            <View style={[styles.controlsCard, { backgroundColor: theme.surface, borderColor: theme.border }]}>
-              <View style={styles.controlItem}>
-                <Text style={[styles.controlLabel, { color: theme.textMuted }]}>Port ID</Text>
-                <TouchableOpacity
-                  onPress={() => setPortPickerVisible(true)}
-                  style={[styles.dropdownBtn, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }]}
-                >
-                  <Text style={{ color: theme.text, fontWeight: "700", fontSize: 14 }}>
-                    PON-{browsePort}
-                  </Text>
-                  <Ionicons name="chevron-down" size={16} color={theme.textMuted} />
-                </TouchableOpacity>
+          /* MODE B: BEFORE SEARCH (Single-line compact: 200 | 201 | PON-1 | 25/30) */
+          <View style={{ gap: 10 }}>
+            <View style={[styles.compactControlBar, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+              <View style={[styles.inlineOltGroup, { backgroundColor: theme.surfaceAlt }]}>
+                {(["200", "201"] as const).map((oltKey) => {
+                  const active = browseOlt === oltKey;
+                  return (
+                    <TouchableOpacity
+                      key={oltKey}
+                      onPress={() => handleSelectBrowseOlt(oltKey)}
+                      style={[
+                        styles.inlineOltBtn,
+                        { backgroundColor: active ? theme.primary : "transparent" },
+                      ]}
+                    >
+                      <Text style={{ color: active ? "#FFFFFF" : theme.text, fontWeight: "800", fontSize: 13 }}>
+                        {oltKey}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
               </View>
 
-              <View style={styles.controlItem}>
-                <Text style={[styles.controlLabel, { color: theme.textMuted }]}>ONU Count</Text>
-                <View style={[styles.countBox, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }]}>
-                  <Text style={{ color: theme.text, fontWeight: "800", fontSize: 14 }}>
-                    {onuCountLabel}
-                  </Text>
-                </View>
+              <TouchableOpacity
+                onPress={() => setPortPickerVisible(true)}
+                style={[styles.inlineDropdownBtn, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }]}
+              >
+                <Text style={{ color: theme.text, fontWeight: "700", fontSize: 13 }}>
+                  PON-{browsePort}
+                </Text>
+                <Ionicons name="chevron-down" size={14} color={theme.textMuted} />
+              </TouchableOpacity>
+
+              <View style={[styles.inlineCountBox, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }]}>
+                <Text style={{ color: theme.text, fontWeight: "800", fontSize: 13 }}>
+                  {onuCountLabel}
+                </Text>
               </View>
             </View>
 
@@ -726,8 +730,6 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
                 theme={theme}
                 showRx={showRx}
                 onPressOnu={handleOpenOnu}
-                maxVisible={browseVisibleCount}
-                onShowMore={() => setBrowseVisibleCount((c) => c + 25)}
                 emptyText={`No ONUs found on OLT ${browseOlt} PON${browsePort}.`}
               />
             )}
@@ -839,6 +841,50 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
           </View>
         </View>
       </Modal>
+
+      {/* All Recent ONUs Modal */}
+      <Modal
+        visible={recentModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setRecentModalVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={[styles.pickerDialog, { backgroundColor: theme.surface, borderColor: theme.border, maxHeight: "75%" }]}>
+            <View style={styles.pickerHeader}>
+              <Text style={[styles.pickerTitle, { color: theme.text }]}>
+                Recent ONUs ({recentOnus.length})
+              </Text>
+              <TouchableOpacity onPress={() => setRecentModalVisible(false)}>
+                <Ionicons name="close" size={22} color={theme.text} />
+              </TouchableOpacity>
+            </View>
+            <ScrollView contentContainerStyle={{ gap: 8 }}>
+              {recentOnus.map((item) => (
+                <TouchableOpacity
+                  key={`${item.olt_short}-${item.onu_id}`}
+                  onPress={() => {
+                    setRecentModalVisible(false);
+                    handleOpenOnu(item);
+                  }}
+                  style={[
+                    styles.recentListItem,
+                    { backgroundColor: theme.surfaceAlt, borderColor: theme.border },
+                  ]}
+                >
+                  <Text style={{ color: theme.text, fontWeight: "800", fontSize: 13, flex: 1 }}>
+                    {item.description}
+                  </Text>
+                  <Text style={{ color: theme.textMuted, fontSize: 12, fontWeight: "700" }}>
+                    {item.olt_short} • {formatShortOnuId(item.onu_id, item.short_id)}
+                  </Text>
+                  <Ionicons name="chevron-forward" size={16} color={theme.textMuted} />
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 });
@@ -929,10 +975,10 @@ const styles = StyleSheet.create({
     textTransform: "uppercase",
     letterSpacing: 0.5,
   },
-  chipsRow: {
+  chipsWrap: {
     flexDirection: "row",
+    flexWrap: "wrap",
     gap: 6,
-    paddingRight: 10,
   },
   chip: {
     borderRadius: 999,
@@ -942,10 +988,29 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
+    maxWidth: "48%",
+  },
+  moreChip: {
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    alignItems: "center",
+    justifyContent: "center",
   },
   chipText: {
     fontSize: 12,
     fontWeight: "700",
+    flexShrink: 1,
+  },
+  recentListItem: {
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
   },
   toolsRow: {
     flexDirection: "row",
@@ -990,36 +1055,44 @@ const styles = StyleSheet.create({
     borderRadius: 9,
     alignItems: "center",
   },
-  controlsCard: {
+  compactControlBar: {
     flexDirection: "row",
-    alignItems: "flex-end",
+    alignItems: "center",
     borderRadius: 12,
     borderWidth: 1,
-    padding: 10,
-    gap: 10,
+    padding: 6,
+    gap: 8,
   },
-  controlItem: {
+  inlineOltGroup: {
+    flexDirection: "row",
+    borderRadius: 9,
+    padding: 3,
+    gap: 3,
+    flex: 1.35,
+  },
+  inlineOltBtn: {
     flex: 1,
-    gap: 4,
+    height: 34,
+    borderRadius: 7,
+    justifyContent: "center",
+    alignItems: "center",
   },
-  controlLabel: {
-    fontSize: 11,
-    fontWeight: "700",
-  },
-  dropdownBtn: {
+  inlineDropdownBtn: {
+    flex: 1,
     height: 40,
     borderRadius: 9,
     borderWidth: 1,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
   },
-  countBox: {
+  inlineCountBox: {
+    minWidth: 62,
     height: 40,
     borderRadius: 9,
     borderWidth: 1,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     justifyContent: "center",
     alignItems: "center",
   },

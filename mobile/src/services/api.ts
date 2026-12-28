@@ -11,6 +11,7 @@ import type {
   PortOnusResponse,
   RxBatchResponse,
   SearchResponse,
+  WifiUpdateResponse,
 } from "../types";
 import { clearToken, loadServerUrl, loadToken } from "./storage";
 
@@ -191,6 +192,21 @@ export async function executeOnuAction(
     olt_short: oltShort,
     action,
     action_href: actionHref,
+    confirm: true,
+  });
+  return data;
+}
+
+export async function updateWifiSsid(payload: {
+  olt_short: string;
+  config_href: string;
+  ssid: string;
+  ssid_value?: string;
+  name: string;
+  shared_key: string;
+}): Promise<WifiUpdateResponse> {
+  const { data } = await api.post<WifiUpdateResponse>("/api/onus/wifi/update", {
+    ...payload,
     confirm: true,
   });
   return data;

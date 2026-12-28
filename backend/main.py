@@ -224,6 +224,16 @@ class OnuActionRequest(BaseModel):
     confirm: bool = False
 
 
+class WifiUpdateRequest(BaseModel):
+    olt_short: str = Field(..., min_length=1, max_length=64)
+    config_href: str = Field(..., min_length=1, max_length=256)
+    ssid: str = Field(..., min_length=1, max_length=64)
+    ssid_value: str | None = Field(default=None, max_length=64)
+    name: str = Field(..., min_length=1, max_length=32)
+    shared_key: str = Field(default="", max_length=63)
+    confirm: bool = False
+
+
 class NoteCreateRequest(BaseModel):
     olt_short: str = Field(..., min_length=1, max_length=64)
     onu_name: str = Field(..., min_length=1, max_length=128)
@@ -511,6 +521,49 @@ def reboot_onu(
         request,
         user,
     )
+
+
+@app.post("/api/onus/wifi/update")
+def update_onu_wifi(
+    payload: WifiUpdateRequest,
+    request: Request,
+    user: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    ip = _client_ip(request)
+    if payload.confirm is not True:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit confirmation (confirm=true) is required to update Wi-Fi settings.",
+        )
+    try:
+        result = olt_manager.update_wifi_ssid(
+            payload.olt_short,
+            config_href=payload.config_href,
+            ssid_label=payload.ssid,
+            ssid_value=payload.ssid_value,
+            new_name=payload.name,
+            new_shared_key=payload.shared_key,
+        )
+        # Never log shared_key!
+        logger.info(
+            "AUDIT WIFI_UPDATE user='%s' ip=%s olt=%s ssid='%s' name='%s' alert='%s'",
+            user,
+            ip,
+            payload.olt_short,
+            payload.ssid,
+            payload.name,
+            result.get("alert_text") or "",
+        )
+        return result
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ConnectionError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except UpstreamOltError as exc:
+        logger.error("Upstream Wi-Fi update error on olt=%s: %s", payload.olt_short, exc)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------

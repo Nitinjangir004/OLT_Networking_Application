@@ -247,23 +247,29 @@ export function OnuDetailsScreen({ match, theme, onBack, onActionCompleted }: Pr
 
             <WanCard entries={details.wan} theme={theme} />
 
-            <WifiCard entries={details.wifi} theme={theme} />
+            <WifiCard
+              entries={details.wifi}
+              oltShort={oltShort}
+              configHref={details.config_href || match.config_href}
+              theme={theme}
+              onUpdated={() => loadDetails(true)}
+            />
 
             <WanBindCard entries={details.wan} theme={theme} />
 
-            {/* Action Buttons: Reboot | Deactivate / Activate | Delete + Info 'i' Circle */}
+            {/* Action Buttons: Delete | Deactivate / Activate | Reboot (Reboot & Delete swapped) */}
             <View style={styles.actionsCard}>
               <View style={styles.actionGrid}>
-                {!!rebootHref && (
+                {!!deleteHref && (
                   <TouchableOpacity
                     onPress={() => {
-                      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
-                      setPendingAction({ type: "reboot", href: rebootHref });
+                      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy).catch(() => undefined);
+                      setPendingAction({ type: "delete", href: deleteHref });
                     }}
-                    style={[styles.actionBtn, { backgroundColor: theme.dangerBg, borderColor: theme.danger }]}
+                    style={[styles.actionBtn, { backgroundColor: theme.danger, borderColor: theme.danger }]}
                   >
-                    <Ionicons name="power" size={17} color={theme.danger} />
-                    <Text style={[styles.actionText, { color: theme.danger }]}>Reboot</Text>
+                    <Ionicons name="trash-outline" size={17} color="#FFFFFF" />
+                    <Text style={[styles.actionText, { color: "#FFFFFF" }]}>Delete</Text>
                   </TouchableOpacity>
                 )}
 
@@ -293,16 +299,16 @@ export function OnuDetailsScreen({ match, theme, onBack, onActionCompleted }: Pr
                   </TouchableOpacity>
                 )}
 
-                {!!deleteHref && (
+                {!!rebootHref && (
                   <TouchableOpacity
                     onPress={() => {
-                      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy).catch(() => undefined);
-                      setPendingAction({ type: "delete", href: deleteHref });
+                      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
+                      setPendingAction({ type: "reboot", href: rebootHref });
                     }}
-                    style={[styles.actionBtn, { backgroundColor: theme.danger, borderColor: theme.danger }]}
+                    style={[styles.actionBtn, { backgroundColor: theme.dangerBg, borderColor: theme.danger }]}
                   >
-                    <Ionicons name="trash-outline" size={17} color="#FFFFFF" />
-                    <Text style={[styles.actionText, { color: "#FFFFFF" }]}>Delete</Text>
+                    <Ionicons name="power" size={17} color={theme.danger} />
+                    <Text style={[styles.actionText, { color: theme.danger }]}>Reboot</Text>
                   </TouchableOpacity>
                 )}
               </View>
