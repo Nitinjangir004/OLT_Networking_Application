@@ -45,6 +45,9 @@ if ($NgrokEnabled) {
     }
 }
 
+# Allow uvicorn/ngrok stderr INFO lines without aborting under $ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Continue"
+
 # Auto-restart loop if uvicorn/ngrok drops unexpectedly (use stop_prod.bat or Ctrl+C to stop)
 while ($true) {
     Write-Host "Starting Syrotech OLT Manager API (production) on http://${ListenHost}:${ListenPort} ..."

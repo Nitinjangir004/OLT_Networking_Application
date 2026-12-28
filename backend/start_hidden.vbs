@@ -17,5 +17,6 @@ If Not fso.FolderExists(logDir) Then
 End If
 
 shell.CurrentDirectory = backendDir
-cmd = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command ""& '" & startScript & "' *>> '" & logFile & "'"""
+' Use cmd.exe >> 2>&1 so PowerShell does not treat uvicorn stderr INFO lines as fatal errors
+cmd = "cmd.exe /c powershell.exe -NoProfile -ExecutionPolicy Bypass -File """ & startScript & """ >> """ & logFile & """ 2>&1"
 shell.Run cmd, 0, False
