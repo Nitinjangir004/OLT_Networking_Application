@@ -3,8 +3,9 @@
 .env.*
 !.env.example
 
-# SQLite local notes database
+# SQLite local notes database & backend logs
 backend/data/
+backend/logs/
 *.db
 *.db-journal
 *.db-wal
