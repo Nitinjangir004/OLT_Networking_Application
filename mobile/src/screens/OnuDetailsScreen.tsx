@@ -14,7 +14,7 @@ import Toast from "react-native-toast-message";
 import { Ionicons } from "@expo/vector-icons";
 import { ActionConfirmModal } from "../components/ActionConfirmModal";
 import { NotesModal } from "../components/NotesModal";
-import { formatShortOnuId } from "../components/OnuTable";
+import { formatShortOnuId, isOnuDeactivated } from "../components/OnuTable";
 import { OpticalCard } from "../components/OpticalCard";
 import { WanBindCard } from "../components/WanBindCard";
 import { WanCard } from "../components/WanCard";
@@ -115,6 +115,11 @@ export function OnuDetailsScreen({ match, theme, onBack, onActionCompleted }: Pr
   const deactivateHref = details?.deactivate_href || match.deactivate_href;
   const activateHref = details?.activate_href || match.activate_href;
   const deleteHref = details?.delete_href || match.delete_href;
+  const deactivated = isOnuDeactivated({
+    status: statusVal,
+    activate_href: activateHref,
+    can_activate: details?.can_activate ?? match.can_activate,
+  });
 
   return (
     <View style={[styles.container, { backgroundColor: theme.bg }]}>
@@ -220,6 +225,25 @@ export function OnuDetailsScreen({ match, theme, onBack, onActionCompleted }: Pr
           </View>
         </View>
 
+        {/* If ONU is DEACTIVATED, show prominent Activate button right at the TOP */}
+        {deactivated && !!activateHref && (
+          <TouchableOpacity
+            onPress={() => {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
+              setPendingAction({ type: "activate", href: activateHref });
+            }}
+            style={[
+              styles.topActivateBtn,
+              { backgroundColor: theme.successBg, borderColor: theme.success },
+            ]}
+          >
+            <Ionicons name="play-circle" size={20} color={theme.success} />
+            <Text style={{ color: theme.success, fontSize: 15, fontWeight: "800" }}>
+              Activate ONU
+            </Text>
+          </TouchableOpacity>
+        )}
+
         {loading && !details ? (
           <View style={styles.loadingWrap}>
             <ActivityIndicator size="large" color={theme.primary} />
@@ -286,7 +310,7 @@ export function OnuDetailsScreen({ match, theme, onBack, onActionCompleted }: Pr
                   </TouchableOpacity>
                 )}
 
-                {!!activateHref && (
+                {!deactivated && !!activateHref && (
                   <TouchableOpacity
                     onPress={() => {
                       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
@@ -444,6 +468,15 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 3,
     borderRadius: 999,
+  },
+  topActivateBtn: {
+    height: 48,
+    borderRadius: 14,
+    borderWidth: 1.5,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
   },
   loadingWrap: {
     alignItems: "center",

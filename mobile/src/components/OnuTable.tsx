@@ -1,5 +1,6 @@
 import React from "react";
 import { StyleSheet, Text, TouchableOpacity, View } from "react-native";
+import { Ionicons } from "@expo/vector-icons";
 import { getSignalHealth, type AppTheme } from "../theme";
 import type { OnuMatch } from "../types";
 
@@ -16,6 +17,15 @@ interface Props {
 export function formatShortOnuId(onuId: string, shortId?: string): string {
   if (shortId) return shortId;
   return (onuId || "").replace(/^GPON\s*\d+\//i, "").trim();
+}
+
+export function isOnuDeactivated(item: {
+  status?: string;
+  activate_href?: string | null;
+  can_activate?: boolean;
+}): boolean {
+  if (item.can_activate || item.activate_href) return true;
+  return /deactiv|disable/i.test(item.status || "");
 }
 
 function formatShortRx(rxText: string | undefined, rxDbm: number | null): string {
@@ -63,7 +73,8 @@ export function OnuTable({
       ) : (
         visible.map((item, idx) => {
           const isOnline = item.status.trim().toLowerCase() === "online";
-          const statusColor = isOnline ? theme.success : theme.danger;
+          const deactivated = isOnuDeactivated(item);
+          const statusColor = deactivated ? theme.warning : isOnline ? theme.success : theme.danger;
           const health = getSignalHealth(item.rx_dbm, theme);
           const isLast = idx === visible.length - 1 && remaining === 0;
 
@@ -83,9 +94,19 @@ export function OnuTable({
               <Text style={[styles.cell, styles.colStatus, { color: statusColor, fontWeight: "700" }]}>
                 {item.status || "?"}
               </Text>
-              <Text style={[styles.cell, styles.colDesc, { color: theme.text, fontWeight: "800" }]}>
-                {item.description}
-              </Text>
+              <View style={styles.descCell}>
+                <Text style={[styles.cell, { color: theme.text, fontWeight: "800", flexShrink: 1 }]}>
+                  {item.description}
+                </Text>
+                {deactivated && (
+                  <Ionicons
+                    name="pause-circle"
+                    size={15}
+                    color={theme.warning}
+                    accessibilityLabel="Deactivated ONU"
+                  />
+                )}
+              </View>
               {showRx && (
                 <Text
                   style={[
@@ -159,6 +180,12 @@ const styles = StyleSheet.create({
   },
   colDesc: {
     flex: 1,
+  },
+  descCell: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
   },
   colRx: {
     width: "17%",

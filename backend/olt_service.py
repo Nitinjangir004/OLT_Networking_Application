@@ -216,22 +216,31 @@ def _infer_wifi_band(label: str) -> str | None:
 
 def _select_and_label_wifi_ssids(raw_entries: list[dict[str, str]]) -> list[dict[str, str]]:
     """Per user rule:
-    - Plain labels (e.g. SSID1, SSID2 without WIFI0/WIFI1) -> show ONLY the first one.
-    - Band-tagged labels (e.g. SSID1(WIFI0), SSID1(WIFI1)) -> show ALL with band badges.
+    - Only keep SSIDs where BOTH Name and Shared Key are non-empty.
+    - Plain labels (e.g. SSID1, SSID2 without WIFI0/WIFI1) -> show ONLY the first configured one.
+    - Band-tagged labels (e.g. SSID1(WIFI0), SSID1(WIFI1)) -> show ALL configured ones with band badges.
     """
     if not raw_entries:
         return []
 
-    has_band_tags = any(_infer_wifi_band(e.get("SSID", "")) is not None for e in raw_entries)
+    non_empty = [
+        e
+        for e in raw_entries
+        if str(e.get("Name") or "").strip() and str(e.get("Shared Key") or "").strip()
+    ]
+    if not non_empty:
+        return []
+
+    has_band_tags = any(_infer_wifi_band(e.get("SSID", "")) is not None for e in non_empty)
     if not has_band_tags:
-        first = raw_entries[0]
+        first = non_empty[0]
         return [
             {
                 "ssid": str(first.get("SSID") or ""),
                 "ssid_value": str(first.get("_ssid_value") or ""),
                 "band": "",
-                "name": str(first.get("Name") or ""),
-                "shared_key": str(first.get("Shared Key") or ""),
+                "name": str(first.get("Name") or "").strip(),
+                "shared_key": str(first.get("Shared Key") or "").strip(),
             }
         ]
 
@@ -240,10 +249,10 @@ def _select_and_label_wifi_ssids(raw_entries: list[dict[str, str]]) -> list[dict
             "ssid": str(e.get("SSID") or ""),
             "ssid_value": str(e.get("_ssid_value") or ""),
             "band": _infer_wifi_band(str(e.get("SSID") or "")) or "",
-            "name": str(e.get("Name") or ""),
-            "shared_key": str(e.get("Shared Key") or ""),
+            "name": str(e.get("Name") or "").strip(),
+            "shared_key": str(e.get("Shared Key") or "").strip(),
         }
-        for e in raw_entries
+        for e in non_empty
     ]
 
 

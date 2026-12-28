@@ -762,8 +762,19 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
                 return (
                   <View
                     key={o.olt_short}
-                    style={[styles.statusRow, { backgroundColor: bg, borderColor: fg }]}
+                    style={[
+                      styles.statusRow,
+                      { backgroundColor: bg, borderColor: fg, flexDirection: "row", alignItems: "center", gap: 10 },
+                    ]}
                   >
+                    <View
+                      style={{
+                        width: 12,
+                        height: 12,
+                        borderRadius: 6,
+                        backgroundColor: fg,
+                      }}
+                    />
                     <View style={{ flex: 1, gap: 2 }}>
                       <Text style={{ color: fg, fontSize: 15, fontWeight: "800" }}>
                         OLT {o.olt_short} — {o.connected ? "Connected" : "Offline"}

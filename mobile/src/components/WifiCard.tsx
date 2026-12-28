@@ -91,15 +91,22 @@ export function WifiCard({ entries, oltShort, configHref, theme, onUpdated }: Pr
     }
   }
 
+  // Only display SSIDs that have BOTH a non-empty Wi-Fi Name and Shared Key
+  const configuredEntries = entries.filter(
+    (w) => (w.name || "").trim().length > 0 && (w.shared_key || "").trim().length > 0
+  );
+
   return (
     <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
       <Text style={[styles.sectionTitle, { color: theme.text }]}>
-        Wi-Fi SSID Configuration ({entries.length})
+        Wi-Fi SSID Configuration ({configuredEntries.length})
       </Text>
-      {entries.length === 0 ? (
-        <Text style={{ color: theme.textMuted, fontSize: 14 }}>No Wi-Fi SSID details found.</Text>
+      {configuredEntries.length === 0 ? (
+        <Text style={{ color: theme.textMuted, fontSize: 14 }}>
+          No configured Wi-Fi SSIDs (with Name & Shared Key) found.
+        </Text>
       ) : (
-        entries.map((wifi, idx) => {
+        configuredEntries.map((wifi, idx) => {
           const bandLabel = wifi.band || "";
           return (
             <View
