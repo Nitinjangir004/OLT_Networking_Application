@@ -1911,24 +1911,31 @@ class OltSessionManager:
                         if pppoe_opt is not None:
                             overrides[str(conn_sel.get("name"))] = pppoe_opt
 
-                    # Preserve VLAN Mode / VLAN ID / Service Mode / MTU from old row if present
-                    for label, kv_keys in (
-                        ("VLAN Mode", ("VLAN Mode",)),
-                        ("Service Mode", ("Service Mode",)),
-                        ("QOS Enable", ("QoS Enable", "QOS Enable")),
+                    # Record old username so we can verify delete even when OLT renumbers Index 2 -> Index 1!
+                    old_username_val = olt_v6.get_ci(old_kv, "UserName", "Username")
+
+                    # Preserve VLAN Mode / VLAN ID / Service Mode / QoS / PPPoE settings (video 00:16-00:20)
+                    for label, kv_keys, fallback_opts in (
+                        ("VLAN Mode", ("VLAN Mode",), ()),
+                        ("Service Mode", ("Service Mode",), ("Internet", "internet")),
+                        ("QOS Enable", ("QoS Enable", "QOS Enable"), ("Disable", "disable")),
+                        ("PPPoE Proxy", ("PPPOE Proxy", "PPPoE Proxy"), ("Disable", "disable")),
+                        ("PPPoE Mode", ("mode", "PPPoE Mode"), ("Auto Connect", "auto")),
+                        ("Nat Enable", ("Nat", "Nat Enable"), ("Enable", "enable")),
                     ):
                         old_val = olt_v6.get_ci(old_kv, *kv_keys)
                         sel = olt_v6.labeled_control(param_form, label, ("select",))
-                        if old_val and isinstance(sel, Tag) and sel.get("name"):
-                            matched = select_option_value(sel, old_val)
+                        if isinstance(sel, Tag) and sel.get("name"):
+                            candidates = ([old_val] if old_val else []) + list(fallback_opts)
+                            matched = select_option_value(sel, *candidates) if candidates else None
                             if matched is not None:
                                 overrides[str(sel.get("name"))] = matched
 
-                    for label, kv_keys in (
-                        ("VLAN ID", ("VLAN ID",)),
-                        ("MTU", ("MTU",)),
+                    for label, kv_keys, default_val in (
+                        ("VLAN ID", ("VLAN ID",), ""),
+                        ("MTU", ("MTU",), "1492"),
                     ):
-                        old_val = olt_v6.get_ci(old_kv, *kv_keys)
+                        old_val = olt_v6.get_ci(old_kv, *kv_keys) or default_val
                         inp = olt_v6.labeled_control(param_form, label, ("input",))
                         if old_val and isinstance(inp, Tag) and inp.get("name"):
                             overrides[str(inp.get("name"))] = old_val
@@ -2045,7 +2052,8 @@ class OltSessionManager:
                                 raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
                             capture_alert(del_resp.text)
 
-                            # Refresh page and CONFIRM old index is actually gone!
+                            # Refresh page and CONFIRM old row is gone!
+                            # NOTE: Syrotech renumbers Index 2 -> Index 1 after deleting Index 1 (confirmed in video 01:00)!
                             ref_resp = olt_v6.request_page(
                                 client.session, "GET", wan_url, headers={"Referer": del_resp.url}
                             )
@@ -2054,15 +2062,25 @@ class OltSessionManager:
                             commit_soup = BeautifulSoup(ref_resp.text, "html.parser")
                             commit_url = ref_resp.url
                             remaining_rows = parse_running_config_rows(commit_soup)
-                            if any(r["index"] == old_idx_str for r in remaining_rows):
+                            old_still_by_user = bool(old_username_val) and (
+                                old_username_val.casefold() != cleaned_user.casefold()
+                            ) and any(
+                                olt_v6.get_ci(r["kv"], "UserName", "Username").casefold()
+                                == old_username_val.casefold()
+                                for r in remaining_rows
+                            )
+                            count_did_not_drop = len(remaining_rows) >= len(after_rows)
+                            if old_still_by_user or count_did_not_drop:
                                 logger.error(
-                                    "WAN delete did not remove index #%s on OLT %s. Cell HTML: %s",
-                                    old_idx_str,
+                                    "WAN delete did not remove old row (before=%d, after=%d, old_user=%s) on OLT %s. Cell HTML: %s",
+                                    len(after_rows),
+                                    len(remaining_rows),
+                                    old_username_val,
                                     entry.short_name,
                                     old_still["delete_cell_html"],
                                 )
                                 raise UpstreamOltError(
-                                    f"Old index #{old_idx_str} is still present after delete attempt. "
+                                    f"Old WAN entry (#{old_idx_str}) was not removed after delete attempt. "
                                     "Stopped before commit so no extra bridge entry is created."
                                 )
                             deleted_old_idx = old_idx_str
@@ -2123,6 +2141,15 @@ class OltSessionManager:
                         raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
                     capture_alert(run_resp.text)
                     committed = True
+
+                    # Video 01:24-01:36: OLT alerts "Please wait and refresh..." before WAN Connect Table updates
+                    time.sleep(2.5)
+                    try:
+                        olt_v6.request_page(
+                            client.session, "GET", wan_url, headers={"Referer": run_resp.url}
+                        )
+                    except RequestException:
+                        pass
             except RequestException as exc:
                 raise UpstreamOltError(
                     f"Failed updating WAN PPPoE on OLT {entry.short_name}: {exc}"
