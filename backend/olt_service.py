@@ -1646,72 +1646,399 @@ class OltSessionManager:
                         return ctrl
             return None
 
-        def _extract_js_action_from_scripts(
-            soup: BeautifulSoup, onclick: str, row_index: str
-        ) -> tuple[str | None, dict[str, str]]:
-            """Try to resolve onclick='delWan(1)' or onclick='whichfun(5)' using page <script> blocks."""
-            who_m = re.search(r"whichfun\d*\(\s*['\"]?(\d+)['\"]?\s*\)", onclick, re.I)
-            direct_who = {"who": who_m.group(1)} if who_m else {}
+        def _strip_js_comments(js: str) -> str:
+            # Remove /* ... */ and // ... comments without mangling URLs like https://
+            out: list[str] = []
+            i = 0
+            n = len(js)
+            in_str: str | None = None
+            while i < n:
+                ch = js[i]
+                if in_str:
+                    out.append(ch)
+                    if ch == "\\" and i + 1 < n:
+                        out.append(js[i + 1])
+                        i += 2
+                        continue
+                    if ch == in_str:
+                        in_str = None
+                    i += 1
+                    continue
+                if ch in ("'", '"'):
+                    in_str = ch
+                    out.append(ch)
+                    i += 1
+                    continue
+                if ch == "/" and i + 1 < n and js[i + 1] == "*":
+                    end = js.find("*/", i + 2)
+                    i = n if end == -1 else end + 2
+                    continue
+                if ch == "/" and i + 1 < n and js[i + 1] == "/":
+                    end = js.find("\n", i + 2)
+                    i = n if end == -1 else end
+                    continue
+                out.append(ch)
+                i += 1
+            return "".join(out)
 
-            fn_m = re.search(r"\b([A-Za-z_]\w*)\s*\(([^)]*)\)", onclick)
-            if not fn_m:
-                return None, direct_who
-
-            fn_name = fn_m.group(1)
-            raw_args = [a.strip().strip("'\"") for a in fn_m.group(2).split(",") if a.strip()]
-            scripts = "\n".join(s.get_text() for s in soup.find_all("script") if s.get_text())
-            body_m = re.search(
-                rf"function\s+{re.escape(fn_name)}\s*\(([^)]*)\)\s*\{{(.*?)\}}",
-                scripts,
-                re.S | re.I,
+        def _extract_js_function_body(scripts: str, fn_name: str) -> tuple[list[str], str] | None:
+            """Extract (params, body) for a JS function using balanced brace matching."""
+            pat = re.compile(
+                rf"(?:function\s+{re.escape(fn_name)}\s*\(([^)]*)\)|(?:var|let|const)?\s*{re.escape(fn_name)}\s*=\s*function\s*\(([^)]*)\))\s*\{{",
+                re.I,
             )
-            if not body_m:
-                return None, direct_who
+            m = pat.search(scripts)
+            if not m:
+                return None
+            raw_params = m.group(1) if m.group(1) is not None else (m.group(2) or "")
+            params_list = [p.strip() for p in raw_params.split(",") if p.strip()]
+            start = m.end()
+            depth = 1
+            i = start
+            n = len(scripts)
+            in_str: str | None = None
+            while i < n and depth > 0:
+                ch = scripts[i]
+                if in_str:
+                    if ch == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if ch == in_str:
+                        in_str = None
+                else:
+                    if ch in ("'", '"'):
+                        in_str = ch
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                i += 1
+            if depth != 0:
+                return None
+            return params_list, scripts[start : i - 1]
 
-            params_list = [p.strip() for p in body_m.group(1).split(",") if p.strip()]
-            body = body_m.group(2)
-            arg_map = {
-                params_list[i]: (raw_args[i] if i < len(raw_args) else row_index)
-                for i in range(len(params_list))
+        def _eval_js_expr(expr: str, arg_map: dict[str, str], var_map: dict[str, str], default_val: str | None) -> str:
+            """Evaluate simple JS string/value concatenation expressions like \"foo.html?idx=\" + idx."""
+            cleaned = expr.strip().rstrip(";").strip()
+            parts_out: list[str] = []
+            # Split on + outside quotes
+            tokens: list[str] = []
+            cur: list[str] = []
+            in_str: str | None = None
+            i = 0
+            while i < len(cleaned):
+                ch = cleaned[i]
+                if in_str:
+                    cur.append(ch)
+                    if ch == "\\" and i + 1 < len(cleaned):
+                        cur.append(cleaned[i + 1])
+                        i += 2
+                        continue
+                    if ch == in_str:
+                        in_str = None
+                elif ch in ("'", '"'):
+                    in_str = ch
+                    cur.append(ch)
+                elif ch == "+":
+                    tokens.append("".join(cur).strip())
+                    cur = []
+                    i += 1
+                    continue
+                else:
+                    cur.append(ch)
+                i += 1
+            if cur:
+                tokens.append("".join(cur).strip())
+
+            for tok in tokens:
+                if not tok:
+                    continue
+                wrap_m = re.match(r"^(?:encodeURIComponent|escape|String|Number|parseInt)\s*\((.+)\)$", tok)
+                if wrap_m:
+                    tok = wrap_m.group(1).strip()
+                if (tok.startswith("'") and tok.endswith("'")) or (tok.startswith('"') and tok.endswith('"')):
+                    parts_out.append(tok[1:-1])
+                elif tok in arg_map:
+                    parts_out.append(arg_map[tok])
+                elif tok in var_map:
+                    parts_out.append(var_map[tok])
+                elif tok.isdigit() or re.match(r"^-?\d+(\.\d+)?$", tok):
+                    parts_out.append(tok)
+                elif default_val is not None:
+                    parts_out.append(default_val)
+            return "".join(parts_out).strip()
+
+        def _parse_js_snippet(
+            snippet: str,
+            soup: BeautifulSoup,
+            arg_map: dict[str, str],
+            default_val: str | None,
+        ) -> dict[str, Any]:
+            """Extract target URL, form override, action URL, form ref, and field overrides from JS code."""
+            result: dict[str, Any] = {
+                "url": None,
+                "action": None,
+                "overrides": {},
+                "form_ref": None,  # ("index", int) | ("name", str) | ("id", str)
+                "submits": False,
+            }
+            if not snippet:
+                return result
+
+            body = _strip_js_comments(snippet)
+
+            # Resolve simple local variables: var url = "foo.html?idx=" + idx;
+            var_map: dict[str, str] = {}
+            for vm in re.finditer(r"\b(?:var|let|const)\s+([A-Za-z_]\w*)\s*=\s*([^;\n]+);", body):
+                vname, vexpr = vm.group(1), vm.group(2).strip()
+                if re.search(r"['\"]|\b(?:%s)\b" % "|".join(re.escape(k) for k in arg_map), vexpr) if arg_map else re.search(r"['\"]|^\d+$", vexpr):
+                    val = _eval_js_expr(vexpr, arg_map, var_map, default_val)
+                    if val:
+                        var_map[vname] = val
+
+            # Map element id -> name so getElementById("who").value = ... maps to actual form field name
+            id_to_name = {
+                str(el.get("id")): str(el.get("name"))
+                for el in soup.find_all(["input", "select", "textarea"])
+                if el.get("id") and el.get("name")
             }
 
-            # Look for URL assignment like location.href = "onuconfigwan.html?who=9&index=" + idx
+            # Direct whichfun(N)
+            who_m = re.search(r"\bwhichfun\d*\(\s*(['\"]?[^'\"\)]+['\"]?)\s*\)", body, re.I)
+            if who_m:
+                who_val = _eval_js_expr(who_m.group(1), arg_map, var_map, default_val)
+                if who_val:
+                    result["overrides"]["who"] = who_val
+                    result["submits"] = True
+
+            # Direct URL navigation: location.href = ..., window.location = ..., document.location = ..., location.replace(...)
             url_m = re.search(
-                r"""(?:location\.href|window\.location(?:\.href)?|location\.replace)\s*(?:=|\()\s*(['"][^'"]+['"](?:\s*\+\s*[^;\n\)]+)*)""",
+                r"""(?:(?:window|document|self|parent|top)\.)?location(?:\.href)?\s*=\s*([^;\n}]+)""",
                 body,
                 re.I,
             )
+            if not url_m:
+                url_m = re.search(
+                    r"""(?:location\.(?:replace|assign)|window\.open)\s*\(\s*([^,\)\n;]+)""",
+                    body,
+                    re.I,
+                )
             if url_m:
-                expr = url_m.group(1)
-                parts_out = []
-                for tok in re.split(r"\s*\+\s*", expr):
-                    tok = tok.strip()
-                    if (tok.startswith("'") and tok.endswith("'")) or (
-                        tok.startswith('"') and tok.endswith('"')
-                    ):
-                        parts_out.append(tok[1:-1])
-                    elif tok in arg_map:
-                        parts_out.append(arg_map[tok])
+                built = _eval_js_expr(url_m.group(1), arg_map, var_map, default_val)
+                if built and (".html" in built.lower() or ".cgi" in built.lower() or ".asp" in built.lower() or ".php" in built.lower() or "?" in built):
+                    result["url"] = built
+
+            # Form reference (e.g. document.forms[0], document.wanform, document.getElementById("wanform"))
+            fidx_m = re.search(r"document\.forms\[\s*(\d+)\s*\]", body, re.I)
+            if fidx_m:
+                result["form_ref"] = ("index", int(fidx_m.group(1)))
+            else:
+                fname_m = re.search(r"document\.forms\[\s*['\"]([^'\"]+)['\"]\s*\]", body, re.I)
+                if fname_m:
+                    result["form_ref"] = ("name", fname_m.group(1))
+                else:
+                    fid_m = re.search(r"document\.getElementById\(\s*['\"]([^'\"]+)['\"]\s*\)\s*\.\s*(?:submit|action)", body, re.I)
+                    if fid_m:
+                        result["form_ref"] = ("id", fid_m.group(1))
                     else:
-                        parts_out.append(row_index)
-                built = "".join(parts_out).strip()
-                if ".html" in built.lower():
-                    return built, direct_who
+                        fdot_m = re.search(r"document\.([A-Za-z_]\w*)\s*\.\s*(?:submit|action|[A-Za-z_]\w*\.value)", body, re.I)
+                        if fdot_m and fdot_m.group(1).lower() not in {"getelementbyid", "getelementsbyname", "location", "forms", "body", "all"}:
+                            result["form_ref"] = ("name", fdot_m.group(1))
 
-            # Look for form field assignment inside JS function (e.g. form.who.value = 9; form.index.value = idx;)
-            js_overrides = dict(direct_who)
-            for assign_m in re.finditer(
-                r"""\.([A-Za-z_]\w*)\.value\s*=\s*(['"]?[^'";\n]+['"]?)""", body
+            # Form action override: form.action = "..."
+            act_m = re.search(r"\.action\s*=\s*([^;\n}]+)", body, re.I)
+            if act_m:
+                built_act = _eval_js_expr(act_m.group(1), arg_map, var_map, default_val)
+                if built_act:
+                    result["action"] = built_act
+
+            if re.search(r"\.submit\s*\(", body, re.I):
+                result["submits"] = True
+
+            # Field assignments:
+            # 1) document.getElementById("id").value = rhs
+            for m in re.finditer(
+                r"""getElementById\(\s*['"]([^'"]+)['"]\s*\)\s*\.value\s*=\s*([^;\n}]+)""",
+                body,
+                re.I,
             ):
-                field_name = assign_m.group(1)
-                rhs = assign_m.group(2).strip().strip("'\"")
-                if rhs in arg_map:
-                    js_overrides[field_name] = arg_map[rhs]
-                elif rhs.isdigit() or not re.match(r"^[A-Za-z_]\w*$", rhs):
-                    js_overrides[field_name] = rhs
-            return None, js_overrides
+                el_id = m.group(1)
+                field_name = id_to_name.get(el_id, el_id)
+                val = _eval_js_expr(m.group(2), arg_map, var_map, default_val)
+                if field_name:
+                    result["overrides"][field_name] = val
 
-        def parse_running_config_rows(soup: BeautifulSoup) -> list[dict[str, Any]]:
+            # 2) document.getElementsByName("name")[0].value = rhs
+            for m in re.finditer(
+                r"""getElementsByName\(\s*['"]([^'"]+)['"]\s*\)\s*\[\s*\d+\s*\]\s*\.value\s*=\s*([^;\n}]+)""",
+                body,
+                re.I,
+            ):
+                field_name = m.group(1)
+                val = _eval_js_expr(m.group(2), arg_map, var_map, default_val)
+                if field_name:
+                    result["overrides"][field_name] = val
+
+            # 3) form["name"].value = rhs or form.elements["name"].value = rhs
+            for m in re.finditer(
+                r"""(?:\.elements)?\[\s*['"]([^'"]+)['"]\s*\]\s*\.value\s*=\s*([^;\n}]+)""",
+                body,
+                re.I,
+            ):
+                field_name = m.group(1)
+                val = _eval_js_expr(m.group(2), arg_map, var_map, default_val)
+                if field_name:
+                    result["overrides"][field_name] = val
+
+            # 4) form.field.value = rhs (classic Syrotech JS)
+            for m in re.finditer(
+                r"""\.([A-Za-z_]\w*)\.value\s*=\s*([^;\n}]+)""",
+                body,
+                re.I,
+            ):
+                field_name = m.group(1)
+                if field_name.lower() in {"style", "location"}:
+                    continue
+                rhs_raw = m.group(2).strip()
+                # Skip unrelated expressions like obj.value = other.value
+                val = _eval_js_expr(rhs_raw, arg_map, var_map, default_val)
+                if field_name and (val != "" or rhs_raw in ("''", '""')):
+                    result["overrides"][field_name] = val
+
+            # Fallback regex for any quoted .html/.cgi URL inside snippet when no assignment matched
+            if not result["url"] and not result["overrides"] and not result["action"]:
+                fallback_url = olt_v6.extract_url_from_js(body)
+                if fallback_url:
+                    result["url"] = fallback_url
+
+            return result
+
+        _JS_SKIP_FUNCS = {
+            "if", "else", "for", "while", "switch", "return", "confirm", "alert", "prompt",
+            "void", "typeof", "parseint", "parsefloat", "number", "string", "boolean",
+            "encodeuricomponent", "decodeuricomponent", "escape", "unescape",
+            "stoppropagation", "preventdefault", "settimeout", "setinterval",
+            "getelementbyid", "getelementsbyname", "function", "event",
+        }
+
+        def _extract_js_action_from_scripts(
+            soup: BeautifulSoup,
+            onclick: str,
+            row_index: str | None,
+            scripts_text: str,
+            _depth: int = 0,
+        ) -> dict[str, Any]:
+            """Resolve inline onclick/javascript: expressions and referenced JS functions (skipping confirm/alert!)."""
+            merged = _parse_js_snippet(onclick, soup, {}, row_index)
+            if merged["url"] or (merged["overrides"] and (merged["submits"] or merged["action"])):
+                return merged
+            if _depth >= 2:
+                return merged
+
+            # Scan ALL function calls (NOT just the first, so `if(confirm(...)) delWan(1)` reaches `delWan`!)
+            for fn_m in re.finditer(r"\b([A-Za-z_]\w*)\s*\(([^()]*)\)", onclick):
+                fn_name = fn_m.group(1)
+                if fn_name.lower() in _JS_SKIP_FUNCS:
+                    continue
+                if fn_name.lower().startswith("whichfun"):
+                    continue
+                raw_args = [a.strip().strip("'\"") for a in fn_m.group(2).split(",") if a.strip()]
+                extracted = _extract_js_function_body(scripts_text, fn_name)
+                if not extracted:
+                    continue
+                params_list, fn_body = extracted
+                arg_map = {
+                    params_list[i]: (raw_args[i] if i < len(raw_args) else (row_index or ""))
+                    for i in range(len(params_list))
+                }
+                sub = _parse_js_snippet(fn_body, soup, arg_map, row_index)
+                if sub["url"] and not merged["url"]:
+                    merged["url"] = sub["url"]
+                if sub["action"] and not merged["action"]:
+                    merged["action"] = sub["action"]
+                if sub["form_ref"] and not merged["form_ref"]:
+                    merged["form_ref"] = sub["form_ref"]
+                if sub["submits"]:
+                    merged["submits"] = True
+                for k, v in sub["overrides"].items():
+                    merged["overrides"].setdefault(k, v)
+
+                # Follow one level of helper calls inside the JS function body (e.g., delWan -> doDelete)
+                if not merged["url"] and not (merged["overrides"] and merged["submits"]):
+                    nested = _extract_js_action_from_scripts(soup, fn_body, row_index, scripts_text, _depth + 1)
+                    if nested["url"] and not merged["url"]:
+                        merged["url"] = nested["url"]
+                    if nested["action"] and not merged["action"]:
+                        merged["action"] = nested["action"]
+                    if nested["form_ref"] and not merged["form_ref"]:
+                        merged["form_ref"] = nested["form_ref"]
+                    if nested["submits"]:
+                        merged["submits"] = True
+                    for k, v in nested["overrides"].items():
+                        merged["overrides"].setdefault(k, v)
+
+                if merged["url"] or (merged["overrides"] and merged["submits"]) or merged["action"]:
+                    break
+
+            return merged
+
+        def _resolve_form_from_js(
+            soup: BeautifulSoup,
+            js_action: dict[str, Any],
+            ctrl: Tag | None,
+            param_form: Tag | None,
+        ) -> Tag | None:
+            forms = soup.find_all("form")
+            form_ref = js_action.get("form_ref")
+            if form_ref:
+                kind, val = form_ref
+                if kind == "index" and isinstance(val, int) and 0 <= val < len(forms):
+                    return forms[val]
+                if kind == "name":
+                    f = soup.find("form", attrs={"name": str(val)})
+                    if isinstance(f, Tag):
+                        return f
+                if kind == "id":
+                    f = soup.find("form", attrs={"id": str(val)})
+                    if isinstance(f, Tag):
+                        return f
+            if isinstance(ctrl, Tag):
+                parent_form = ctrl.find_parent("form")
+                if isinstance(parent_form, Tag):
+                    return parent_form
+            overrides = js_action.get("overrides") or {}
+            if overrides:
+                override_keys = set(overrides.keys())
+                for f in forms:
+                    names = {str(el.get("name")) for el in f.find_all(["input", "select", "textarea"]) if el.get("name")}
+                    if override_keys.issubset(names):
+                        return f
+            if isinstance(param_form, Tag):
+                return param_form
+            return forms[0] if forms else None
+
+        def _collect_scripts_text(soup: BeautifulSoup, base_url: str, session_obj: Any, origin: str, ext_cache: dict[str, str]) -> str:
+            parts = [s.get_text() for s in soup.find_all("script") if not s.get("src") and s.get_text()]
+            for s in soup.find_all("script", src=True):
+                src = str(s.get("src") or "").strip()
+                if not src:
+                    continue
+                script_url = urljoin(base_url, src)
+                b = urlsplit(origin)
+                t = urlsplit(script_url)
+                if (b.scheme, b.netloc) != (t.scheme, t.netloc):
+                    continue
+                if script_url not in ext_cache:
+                    try:
+                        sr = olt_v6.request_page(session_obj, "GET", script_url, headers={"Referer": base_url})
+                        ext_cache[script_url] = sr.text if sr.ok else ""
+                    except RequestException:
+                        ext_cache[script_url] = ""
+                if ext_cache[script_url]:
+                    parts.append(ext_cache[script_url])
+            return "\n".join(parts)
+
+        def parse_running_config_rows(soup: BeautifulSoup, scripts_text: str) -> list[dict[str, Any]]:
             for table in soup.find_all("table"):
                 rows = table.find_all("tr")
                 if len(rows) < 2:
@@ -1735,38 +2062,45 @@ class OltSessionManager:
                     if not idx_val:
                         continue
                     del_cell = cells[del_col] if del_col < len(cells) else cells[-1]
-                    del_href = None
-                    del_control = None
-                    del_js_overrides: dict[str, str] = {}
+                    del_href: str | None = None
+                    del_control: Tag | None = None
+                    del_js_action: dict[str, Any] = {"url": None, "action": None, "overrides": {}, "form_ref": None, "submits": False}
 
-                    del_link = del_cell.find("a", href=True)
-                    if isinstance(del_link, Tag):
-                        href = str(del_link.get("href") or "").strip()
+                    # Check cell itself AND all clickable descendants
+                    candidates = [del_cell] + list(del_cell.find_all(["a", "img", "input", "button", "span", "div", "i"]))
+                    for el in candidates:
+                        if not isinstance(el, Tag):
+                            continue
+                        href = str(el.get("href") or "").strip() if el.name == "a" else ""
                         if href and not href.lower().startswith(("javascript:", "#")):
                             del_href = href
-                        else:
-                            onclick_str = (str(del_link.get("onclick") or "") + " " + href).strip()
-                            del_href = olt_v6.extract_url_from_js(onclick_str)
-                            if not del_href:
-                                del_href, del_js_overrides = _extract_js_action_from_scripts(
-                                    soup, onclick_str, idx_val
-                                )
-                            del_control = del_link
-
-                    if not del_href:
-                        for el in del_cell.find_all(["img", "input", "button", "span", "td", "a"]):
-                            if el.name == "input" and str(el.get("type", "")).lower() in {"submit", "image", "button"}:
+                            del_control = el
+                            break
+                        js_parts = []
+                        for attr in ("onclick", "onmouseup", "onmousedown"):
+                            val = str(el.get(attr) or "").strip()
+                            if val:
+                                js_parts.append(val)
+                        if href.lower().startswith("javascript:"):
+                            js_parts.append(href[len("javascript:"):].strip())
+                        if js_parts:
+                            js_str = " ; ".join(js_parts)
+                            action = _extract_js_action_from_scripts(soup, js_str, idx_val, scripts_text)
+                            if action["url"]:
+                                del_href = action["url"]
+                                del_js_action = action
                                 del_control = el
-                            oc = str(el.get("onclick") or "").strip()
-                            if oc:
-                                del_href = olt_v6.extract_url_from_js(oc)
-                                if not del_href:
-                                    del_href, del_js_overrides = _extract_js_action_from_scripts(
-                                        soup, oc, idx_val
-                                    )
-                                if del_href or del_js_overrides:
-                                    del_control = el
-                                    break
+                                break
+                            if action["overrides"] or action["action"] or action["submits"]:
+                                del_js_action = action
+                                del_control = el
+                                break
+                            if del_control is None:
+                                del_control = el
+                        elif el.name == "input" and str(el.get("type", "")).lower() in {"submit", "image", "button"}:
+                            if del_control is None:
+                                del_control = el
+
                     parsed.append(
                         {
                             "index": idx_val,
@@ -1774,8 +2108,9 @@ class OltSessionManager:
                             "kv": olt_v6.parse_kv_config_blob(cfg_blob),
                             "delete_href": del_href,
                             "delete_control": del_control,
-                            "delete_js_overrides": del_js_overrides,
-                            "delete_cell_html": str(del_cell)[:400],
+                            "delete_js_overrides": dict(del_js_action.get("overrides") or {}),
+                            "delete_js_action": del_js_action,
+                            "delete_cell_html": str(del_cell)[:600],
                         }
                     )
                 return parsed
@@ -1863,6 +2198,7 @@ class OltSessionManager:
             client = self._ensure_client(entry)
             config_url = urljoin(client.list_url, safe_config)
             alerts: list[str] = []
+            ext_script_cache: dict[str, str] = {}
 
             def capture_alert(html: str) -> None:
                 m = re.search(r"""alert\s*\(\s*['"]([^'"]+)['"]\s*\)""", html, re.I)
@@ -1888,7 +2224,10 @@ class OltSessionManager:
                         raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
 
                     soup = BeautifulSoup(wan_resp.text, "html.parser")
-                    before_rows = parse_running_config_rows(soup)
+                    before_scripts = _collect_scripts_text(
+                        soup, wan_resp.url, client.session, client.origin, ext_script_cache
+                    )
+                    before_rows = parse_running_config_rows(soup, before_scripts)
                     before_indices = {r["index"] for r in before_rows}
 
                     target_old_row = None
@@ -1897,7 +2236,6 @@ class OltSessionManager:
                     if target_old_row is None and before_rows:
                         target_old_row = before_rows[0]
                     old_kv = target_old_row["kv"] if target_old_row else {}
-                    old_idx_str = target_old_row["index"] if target_old_row else (str(old_index) if old_index else None)
 
                     # Locate the WAN Connect Parameter Configuration form
                     user_input = olt_v6.labeled_control(soup, "Username", ("input",))
@@ -1932,9 +2270,6 @@ class OltSessionManager:
                         pppoe_opt = select_option_value(conn_sel, "PPPOE", "pppoe")
                         if pppoe_opt is not None:
                             overrides[str(conn_sel.get("name"))] = pppoe_opt
-
-                    # Record old username so we can verify delete even when OLT renumbers Index 2 -> Index 1!
-                    old_username_val = olt_v6.get_ci(old_kv, "UserName", "Username")
 
                     # Preserve VLAN Mode / VLAN ID / Service Mode / QoS / PPPoE settings (video 00:16-00:20)
                     for label, kv_keys, fallback_opts in (
@@ -1996,7 +2331,10 @@ class OltSessionManager:
                     if _is_session_lost_html(after_resp.text):
                         raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
                     after_soup = BeautifulSoup(after_resp.text, "html.parser")
-                    after_rows = parse_running_config_rows(after_soup)
+                    after_scripts = _collect_scripts_text(
+                        after_soup, after_resp.url, client.session, client.origin, ext_script_cache
+                    )
+                    after_rows = parse_running_config_rows(after_soup, after_scripts)
 
                     # Verify a NEW entry exists BEFORE deleting the old one!
                     new_rows = [r for r in after_rows if r["index"] not in before_indices]
@@ -2020,6 +2358,7 @@ class OltSessionManager:
                     # Re-fetch after EVERY delete because Syrotech renumbers remaining indexes (2 -> 1, 3 -> 2, etc.)!
                     deleted_old_indices: list[str] = []
                     commit_soup = after_soup
+                    commit_scripts = after_scripts
                     commit_url = after_resp.url
                     current_rows = list(after_rows)
 
@@ -2059,29 +2398,61 @@ class OltSessionManager:
                         victim = min(to_delete, key=_idx_num)
                         victim_idx = victim["index"]
                         prev_count = len(current_rows)
+                        del_js = victim.get("delete_js_action") or {}
+
+                        cur_param_user = olt_v6.labeled_control(commit_soup, "Username", ("input",))
+                        cur_param_form = cur_param_user.find_parent("form") if isinstance(cur_param_user, Tag) else None
 
                         del_resp = None
                         if victim["delete_href"]:
                             del_url = urljoin(commit_url, victim["delete_href"])
                             check_same_origin(client.origin, del_url)
+                            logger.info("WAN delete GET on OLT %s (index #%s) -> %s", entry.short_name, victim_idx, del_url)
                             del_resp = olt_v6.request_page(
                                 client.session, "GET", del_url, headers={"Referer": commit_url}
                             )
-                        elif victim["delete_js_overrides"] or (
+                        elif victim["delete_js_overrides"] or del_js.get("action") or (
                             isinstance(victim["delete_control"], Tag)
                             and victim["delete_control"].name == "input"
                         ):
                             del_ctrl = victim["delete_control"]
-                            del_form = del_ctrl.find_parent("form") if isinstance(del_ctrl, Tag) else commit_soup.find("form")
+                            del_form = _resolve_form_from_js(
+                                commit_soup, del_js, del_ctrl if isinstance(del_ctrl, Tag) else None, cur_param_form
+                            )
                             if isinstance(del_form, Tag):
-                                del_payload = olt_v6.form_payload(
-                                    del_form,
-                                    victim["delete_js_overrides"],
-                                    del_ctrl if isinstance(del_ctrl, Tag) else None,
-                                )
-                                del_action = urljoin(commit_url, str(del_form.get("action") or commit_url))
+                                del_overrides = dict(victim["delete_js_overrides"])
+                                if del_form is cur_param_form and del_overrides:
+                                    # Shared form: send ONLY hidden inputs + delete overrides (NEVER Mode=bridge!)
+                                    del_fields: list[tuple[str, str]] = []
+                                    for ctrl in del_form.find_all("input"):
+                                        kind = str(ctrl.get("type", "text")).lower()
+                                        name = ctrl.get("name")
+                                        if kind == "hidden" and name and not ctrl.has_attr("disabled"):
+                                            del_fields.append((str(name), str(ctrl.get("value", ""))))
+                                    if isinstance(del_ctrl, Tag) and del_ctrl.name == "input" and del_ctrl.get("name"):
+                                        del_fields.append((str(del_ctrl.get("name")), str(del_ctrl.get("value", ""))))
+                                    for k, v in del_overrides.items():
+                                        del_fields = [(ck, cv) for ck, cv in del_fields if ck != k]
+                                        del_fields.append((k, v))
+                                    del_payload = del_fields
+                                else:
+                                    del_payload = olt_v6.form_payload(
+                                        del_form,
+                                        del_overrides,
+                                        del_ctrl if isinstance(del_ctrl, Tag) else None,
+                                    )
+                                action_target = del_js.get("action") or str(del_form.get("action") or commit_url)
+                                del_action = urljoin(commit_url, action_target)
                                 check_same_origin(client.origin, del_action)
                                 del_method = str(del_form.get("method", "post")).lower()
+                                logger.info(
+                                    "WAN delete %s on OLT %s (index #%s) -> %s overrides=%s",
+                                    del_method.upper(),
+                                    entry.short_name,
+                                    victim_idx,
+                                    del_action,
+                                    del_overrides,
+                                )
                                 del_resp = (
                                     olt_v6.request_page(
                                         client.session, "GET", del_action, params=del_payload, headers={"Referer": commit_url}
@@ -2094,9 +2465,10 @@ class OltSessionManager:
 
                         if del_resp is None:
                             logger.error(
-                                "WAN delete control unrecognized on OLT %s (index #%s). Cell HTML: %s",
+                                "WAN delete control unrecognized on OLT %s (index #%s). js=%s Cell HTML: %s",
                                 entry.short_name,
                                 victim_idx,
+                                del_js,
                                 victim["delete_cell_html"],
                             )
                             raise UpstreamOltError(
@@ -2114,15 +2486,21 @@ class OltSessionManager:
                         if _is_session_lost_html(ref_resp.text):
                             raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
                         commit_soup = BeautifulSoup(ref_resp.text, "html.parser")
+                        commit_scripts = _collect_scripts_text(
+                            commit_soup, ref_resp.url, client.session, client.origin, ext_script_cache
+                        )
                         commit_url = ref_resp.url
-                        current_rows = parse_running_config_rows(commit_soup)
+                        current_rows = parse_running_config_rows(commit_soup, commit_scripts)
                         if len(current_rows) >= prev_count:
                             logger.error(
-                                "WAN delete did not drop row count (before=%d, after=%d, victim=#%s) on OLT %s. Cell HTML: %s",
+                                "WAN delete did not drop row count (before=%d, after=%d, victim=#%s) on OLT %s. "
+                                "href=%s js=%s Cell HTML: %s",
                                 prev_count,
                                 len(current_rows),
                                 victim_idx,
                                 entry.short_name,
+                                victim["delete_href"],
+                                del_js,
                                 victim["delete_cell_html"],
                             )
                             raise UpstreamOltError(
@@ -2142,7 +2520,7 @@ class OltSessionManager:
                     commit_param_submit = find_submit_btn(commit_param_form) if isinstance(commit_param_form, Tag) else None
                     run_form, run_submit = find_running_config_commit(commit_soup, commit_param_submit)
 
-                    if not isinstance(run_form, Tag) or not isinstance(run_submit, Tag):
+                    if not isinstance(run_submit, Tag):
                         logger.error(
                             "WAN running-config Submit button not uniquely identified on OLT %s. Aborting commit.",
                             entry.short_name,
@@ -2152,41 +2530,83 @@ class OltSessionManager:
                             "'WAN Connect running-config' Submit button. Please click Submit in OLT UI."
                         )
 
-                    run_overrides: dict[str, str] = {}
-                    run_who = olt_v6.extract_whichfun_value(run_submit)
-                    if run_who is not None:
-                        run_overrides["who"] = run_who
-
-                    # If commit button shares a form with Mode/Username, send ONLY hidden inputs + commit button/who
-                    # so we NEVER re-add a Mode=bridge WAN entry!
-                    if run_form is commit_param_form:
-                        run_fields: list[tuple[str, str]] = []
-                        for ctrl in run_form.find_all("input"):
-                            kind = str(ctrl.get("type", "text")).lower()
-                            name = ctrl.get("name")
-                            if kind == "hidden" and name and not ctrl.has_attr("disabled"):
-                                run_fields.append((str(name), str(ctrl.get("value", ""))))
-                        if run_submit.get("name"):
-                            run_fields.append((str(run_submit.get("name")), str(run_submit.get("value", "Submit"))))
-                        for k, v in run_overrides.items():
-                            run_fields = [(ck, cv) for ck, cv in run_fields if ck != k]
-                            run_fields.append((k, v))
-                        run_payload = run_fields
-                    else:
-                        run_payload = olt_v6.form_payload(run_form, run_overrides, run_submit)
-
-                    run_action = urljoin(commit_url, str(run_form.get("action") or commit_url))
-                    check_same_origin(client.origin, run_action)
-                    run_method = str(run_form.get("method", "post")).lower()
-                    run_resp = (
-                        olt_v6.request_page(
-                            client.session, "GET", run_action, params=run_payload, headers={"Referer": commit_url}
-                        )
-                        if run_method == "get"
-                        else olt_v6.request_page(
-                            client.session, "POST", run_action, data=run_payload, headers={"Referer": commit_url}
-                        )
+                    run_js_str = " ; ".join(
+                        str(run_submit.get(a) or "").strip()
+                        for a in ("onclick", "onmouseup", "onmousedown")
+                        if run_submit.get(a)
                     )
+                    run_js = (
+                        _extract_js_action_from_scripts(commit_soup, run_js_str, None, commit_scripts)
+                        if run_js_str
+                        else {"url": None, "action": None, "overrides": {}, "form_ref": None, "submits": False}
+                    )
+
+                    if run_js.get("url"):
+                        run_get_url = urljoin(commit_url, run_js["url"])
+                        check_same_origin(client.origin, run_get_url)
+                        logger.info("WAN commit GET on OLT %s -> %s", entry.short_name, run_get_url)
+                        run_resp = olt_v6.request_page(
+                            client.session, "GET", run_get_url, headers={"Referer": commit_url}
+                        )
+                    else:
+                        resolved_run_form = _resolve_form_from_js(
+                            commit_soup, run_js, run_submit, run_form if isinstance(run_form, Tag) else commit_param_form
+                        )
+                        if not isinstance(resolved_run_form, Tag):
+                            logger.error(
+                                "WAN running-config Submit form not found on OLT %s. btn=%s js=%s",
+                                entry.short_name,
+                                str(run_submit)[:300],
+                                run_js,
+                            )
+                            raise UpstreamOltError(
+                                "Created new WAN entry and deleted old index, but could not safely locate the "
+                                "'WAN Connect running-config' Submit form. Please click Submit in OLT UI."
+                            )
+
+                        run_overrides: dict[str, str] = dict(run_js.get("overrides") or {})
+                        run_who = olt_v6.extract_whichfun_value(run_submit)
+                        if run_who is not None:
+                            run_overrides["who"] = run_who
+
+                        # If commit button shares a form with Mode/Username, send ONLY hidden inputs + commit button/overrides
+                        # so we NEVER re-add a Mode=bridge WAN entry!
+                        if resolved_run_form is commit_param_form:
+                            run_fields: list[tuple[str, str]] = []
+                            for ctrl in resolved_run_form.find_all("input"):
+                                kind = str(ctrl.get("type", "text")).lower()
+                                name = ctrl.get("name")
+                                if kind == "hidden" and name and not ctrl.has_attr("disabled"):
+                                    run_fields.append((str(name), str(ctrl.get("value", ""))))
+                            if run_submit.get("name"):
+                                run_fields.append((str(run_submit.get("name")), str(run_submit.get("value", "Submit"))))
+                            for k, v in run_overrides.items():
+                                run_fields = [(ck, cv) for ck, cv in run_fields if ck != k]
+                                run_fields.append((k, v))
+                            run_payload = run_fields
+                        else:
+                            run_payload = olt_v6.form_payload(resolved_run_form, run_overrides, run_submit)
+
+                        run_action_target = run_js.get("action") or str(resolved_run_form.get("action") or commit_url)
+                        run_action = urljoin(commit_url, run_action_target)
+                        check_same_origin(client.origin, run_action)
+                        run_method = str(resolved_run_form.get("method", "post")).lower()
+                        logger.info(
+                            "WAN commit %s on OLT %s -> %s overrides=%s",
+                            run_method.upper(),
+                            entry.short_name,
+                            run_action,
+                            run_overrides,
+                        )
+                        run_resp = (
+                            olt_v6.request_page(
+                                client.session, "GET", run_action, params=run_payload, headers={"Referer": commit_url}
+                            )
+                            if run_method == "get"
+                            else olt_v6.request_page(
+                                client.session, "POST", run_action, data=run_payload, headers={"Referer": commit_url}
+                            )
+                        )
                     if _is_session_lost_html(run_resp.text):
                         raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
                     capture_alert(run_resp.text)
