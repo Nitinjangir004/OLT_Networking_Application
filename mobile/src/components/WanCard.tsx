@@ -4,6 +4,7 @@ import {
   KeyboardAvoidingView,
   Modal,
   Platform,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -189,6 +190,10 @@ export function WanCard({ entries, oltShort, configHref, theme, onUpdated }: Pro
           behavior={Platform.OS === "ios" ? "padding" : "height"}
           style={styles.modalBackdrop}
         >
+          <ScrollView
+            contentContainerStyle={{ flexGrow: 1, justifyContent: "center" }}
+            keyboardShouldPersistTaps="handled"
+          >
           <View style={[styles.modalDialog, { backgroundColor: theme.surface, borderColor: theme.border }]}>
             <Text style={[styles.modalTitle, { color: theme.text }]}>
               Edit WAN #{editing?.index} (Route • PPPoE)
@@ -252,6 +257,7 @@ export function WanCard({ entries, oltShort, configHref, theme, onUpdated }: Pro
               </TouchableOpacity>
             </View>
           </View>
+          </ScrollView>
         </KeyboardAvoidingView>
       </Modal>
     </View>
