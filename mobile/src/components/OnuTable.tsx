@@ -74,7 +74,7 @@ export function OnuTable({
         visible.map((item, idx) => {
           const isOnline = item.status.trim().toLowerCase() === "online";
           const deactivated = isOnuDeactivated(item);
-          const statusColor = isOnline ? theme.success : theme.danger;
+          const statusColor = deactivated ? theme.warning : isOnline ? theme.success : theme.danger;
           const health = getSignalHealth(item.rx_dbm, theme);
           const isLast = idx === visible.length - 1 && remaining === 0;
 

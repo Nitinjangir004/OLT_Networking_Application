@@ -7,10 +7,12 @@ import type {
   OnuActionType,
   OnuDetails,
   OnuMatch,
+  OnuNameUpdateResponse,
   OnuNote,
   PortOnusResponse,
   RxBatchResponse,
   SearchResponse,
+  WanUpdateResponse,
   WifiUpdateResponse,
 } from "../types";
 import { clearToken, loadServerUrl, loadToken } from "./storage";
@@ -171,6 +173,7 @@ export async function getOnuDetails(match: OnuMatch): Promise<OnuDetails> {
     olt_short: match.olt_short,
     optical_href: match.optical_href,
     config_href: match.config_href,
+    detail_href: match.detail_href ?? null,
     reboot_href: match.reboot_href,
     deactivate_href: match.deactivate_href ?? null,
     activate_href: match.activate_href ?? null,
@@ -206,6 +209,32 @@ export async function updateWifiSsid(payload: {
   shared_key: string;
 }): Promise<WifiUpdateResponse> {
   const { data } = await api.post<WifiUpdateResponse>("/api/onus/wifi/update", {
+    ...payload,
+    confirm: true,
+  });
+  return data;
+}
+
+export async function updateOnuName(payload: {
+  olt_short: string;
+  detail_href: string;
+  name: string;
+}): Promise<OnuNameUpdateResponse> {
+  const { data } = await api.post<OnuNameUpdateResponse>("/api/onus/name/update", {
+    ...payload,
+    confirm: true,
+  });
+  return data;
+}
+
+export async function updateWanPppoe(payload: {
+  olt_short: string;
+  config_href: string;
+  old_index?: string;
+  username: string;
+  password: string;
+}): Promise<WanUpdateResponse> {
+  const { data } = await api.post<WanUpdateResponse>("/api/onus/wan/update", {
     ...payload,
     confirm: true,
   });
