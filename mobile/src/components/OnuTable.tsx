@@ -4,10 +4,12 @@ import { Ionicons } from "@expo/vector-icons";
 import { getSignalHealth, type AppTheme } from "../theme";
 import type { OnuMatch } from "../types";
 
+export type OnuMetricMode = "none" | "rx" | "wan";
+
 interface Props {
   items: OnuMatch[];
   theme: AppTheme;
-  showRx: boolean;
+  metricMode: OnuMetricMode;
   onPressOnu: (item: OnuMatch) => void;
   maxVisible?: number;
   onShowMore?: () => void;
@@ -39,12 +41,15 @@ function formatShortRx(rxText: string | undefined, rxDbm: number | null): string
 export function OnuTable({
   items,
   theme,
-  showRx,
+  metricMode,
   onPressOnu,
   maxVisible,
   onShowMore,
   emptyText = "No ONUs found.",
 }: Props) {
+  const showRx = metricMode === "rx";
+  const showWan = metricMode === "wan";
+  const showMetric = showRx || showWan;
   const visible = maxVisible && items.length > maxVisible ? items.slice(0, maxVisible) : items;
   const remaining = maxVisible ? Math.max(0, items.length - visible.length) : 0;
 
@@ -59,9 +64,9 @@ export function OnuTable({
         <Text style={[styles.th, styles.colId, { color: theme.textMuted }]}>ID</Text>
         <Text style={[styles.th, styles.colStatus, { color: theme.textMuted }]}>Status</Text>
         <Text style={[styles.th, styles.colDesc, { color: theme.textMuted }]}>Description</Text>
-        {showRx && (
-          <Text style={[styles.th, styles.colRx, { color: theme.textMuted, textAlign: "right" }]}>
-            RX
+        {showMetric && (
+          <Text style={[styles.th, showWan ? styles.colWan : styles.colRx, { color: theme.textMuted, textAlign: "right" }]}>
+            {showWan ? "WAN" : "RX"}
           </Text>
         )}
       </View>
@@ -97,8 +102,8 @@ export function OnuTable({
               <Text style={[styles.cell, styles.colDesc, { color: theme.text, fontWeight: "800" }]}>
                 {item.description}
               </Text>
-              {(showRx || deactivated) && (
-                <View style={showRx ? styles.rxCellWrap : styles.deactOnlyWrap}>
+              {(showMetric || deactivated) && (
+                <View style={showWan ? styles.wanCellWrap : showRx ? styles.rxCellWrap : styles.deactOnlyWrap}>
                   {deactivated && (
                     <Ionicons
                       name="pause-circle"
@@ -121,6 +126,25 @@ export function OnuTable({
                       {formatShortRx(item.rx_optical_level, item.rx_dbm)}
                     </Text>
                   )}
+                  {showWan && (() => {
+                    const ws = (item.wan_status || "").trim();
+                    const low = ws.toLowerCase();
+                    const isConn = low === "connected";
+                    const isDisc = low.includes("disconnect") || low === "none";
+                    const label = isConn ? "Conn." : low.includes("disconnect") ? "Disc." : ws || "—";
+                    const fg = isConn ? theme.success : isDisc ? theme.danger : theme.textMuted;
+                    return (
+                      <Text
+                        style={[
+                          styles.cell,
+                          { color: fg, fontWeight: "800", textAlign: "right" },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {label}
+                      </Text>
+                    );
+                  })()}
                 </View>
               )}
             </TouchableOpacity>
@@ -191,7 +215,17 @@ const styles = StyleSheet.create({
   colRx: {
     width: "22%",
   },
+  colWan: {
+    width: "22%",
+  },
   rxCellWrap: {
+    width: "22%",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: 5,
+  },
+  wanCellWrap: {
     width: "22%",
     flexDirection: "row",
     alignItems: "center",

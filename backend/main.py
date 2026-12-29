@@ -195,6 +195,8 @@ class OnuDetailsRequest(BaseModel):
     deactivate_href: str | None = Field(default=None, max_length=256)
     activate_href: str | None = Field(default=None, max_length=256)
     delete_href: str | None = Field(default=None, max_length=256)
+    detail_href: str | None = Field(default=None, max_length=256)
+    modify_href: str | None = Field(default=None, max_length=256)
     description: str | None = Field(default=None, max_length=128)
     pon_port: str | None = Field(default=None, max_length=32)
     onu_id: str | None = Field(default=None, max_length=64)
@@ -209,6 +211,24 @@ class RxBatchItem(BaseModel):
 class RxBatchRequest(BaseModel):
     olt_short: str = Field(..., min_length=1, max_length=64)
     items: list[RxBatchItem] = Field(..., max_length=150)
+
+
+class WanStatusBatchItem(BaseModel):
+    key: str = Field(..., min_length=1, max_length=64)
+    config_href: str = Field(..., min_length=1, max_length=256)
+
+
+class WanStatusBatchRequest(BaseModel):
+    olt_short: str = Field(..., min_length=1, max_length=64)
+    items: list[WanStatusBatchItem] = Field(..., max_length=150)
+
+
+class OnuNameUpdateRequest(BaseModel):
+    olt_short: str = Field(..., min_length=1, max_length=64)
+    detail_href: str | None = Field(default=None, max_length=256)
+    modify_href: str | None = Field(default=None, max_length=256)
+    name: str = Field(..., min_length=1, max_length=64)
+    confirm: bool = False
 
 
 class RebootRequest(BaseModel):
@@ -231,15 +251,6 @@ class WifiUpdateRequest(BaseModel):
     ssid_value: str | None = Field(default=None, max_length=64)
     name: str = Field(..., min_length=1, max_length=32)
     shared_key: str = Field(default="", max_length=63)
-    confirm: bool = False
-
-
-class WanUpdateRequest(BaseModel):
-    olt_short: str = Field(..., min_length=1, max_length=64)
-    config_href: str = Field(..., min_length=1, max_length=256)
-    old_index: str = Field(default="1", max_length=16)
-    username: str = Field(..., min_length=1, max_length=64)
-    password: str = Field(..., min_length=1, max_length=64)
     confirm: bool = False
 
 
@@ -405,6 +416,27 @@ def fetch_onus_rx_batch(
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
 
+@app.post("/api/onus/wan-status")
+def fetch_onus_wan_status_batch(
+    payload: WanStatusBatchRequest,
+    _user: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        statuses = olt_manager.fetch_wan_status_batch(
+            payload.olt_short,
+            [{"key": i.key, "config_href": i.config_href} for i in payload.items],
+        )
+        return {"olt_short": payload.olt_short, "statuses": statuses}
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ConnectionError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except UpstreamOltError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
 # ---------------------------------------------------------------------------
 # 4. ONU Full Details
 # ---------------------------------------------------------------------------
@@ -422,6 +454,8 @@ def onu_details(
             deactivate_href=payload.deactivate_href,
             activate_href=payload.activate_href,
             delete_href=payload.delete_href,
+            detail_href=payload.detail_href,
+            modify_href=payload.modify_href,
             description=payload.description,
             pon_port=payload.pon_port,
             onu_id=payload.onu_id,
@@ -532,9 +566,9 @@ def reboot_onu(
     )
 
 
-@app.post("/api/onus/wan/update")
-def update_onu_wan(
-    payload: WanUpdateRequest,
+@app.post("/api/onus/name/update")
+def update_onu_name(
+    payload: OnuNameUpdateRequest,
     request: Request,
     user: str = Depends(get_current_user),
 ) -> dict[str, Any]:
@@ -542,25 +576,22 @@ def update_onu_wan(
     if payload.confirm is not True:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Explicit confirmation (confirm=true) is required to update WAN PPPoE credentials.",
+            detail="Explicit confirmation (confirm=true) is required to rename an ONU.",
         )
     try:
-        result = olt_manager.update_wan_pppoe(
+        result = olt_manager.update_onu_name(
             payload.olt_short,
-            config_href=payload.config_href,
-            old_index=payload.old_index,
-            new_username=payload.username,
-            new_password=payload.password,
+            detail_href=payload.detail_href,
+            modify_href=payload.modify_href,
+            new_name=payload.name,
         )
-        # Never log PPPoE password!
         logger.info(
-            "AUDIT WAN_UPDATE user='%s' ip=%s olt=%s old_index=%s username='%s' deleted_old=%s alert='%s'",
+            "AUDIT ONU_NAME_UPDATE user='%s' ip=%s olt=%s target=%s name='%s' alert='%s'",
             user,
             ip,
             payload.olt_short,
-            payload.old_index,
-            payload.username.strip(),
-            result.get("deleted_old_index"),
+            payload.detail_href or payload.modify_href or "",
+            payload.name,
             result.get("alert_text") or "",
         )
         return result
@@ -571,7 +602,7 @@ def update_onu_wan(
     except ConnectionError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except UpstreamOltError as exc:
-        logger.error("Upstream WAN update error on olt=%s: %s", payload.olt_short, exc)
+        logger.error("Upstream ONU name update error on olt=%s: %s", payload.olt_short, exc)
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
 

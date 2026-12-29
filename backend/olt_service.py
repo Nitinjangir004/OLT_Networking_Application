@@ -188,6 +188,10 @@ def _parse_onu_rows_with_actions(html: str) -> list[dict[str, Any]]:
                     record["_activate_href"] = href
                 elif link_text == "delete":
                     record["_delete_href"] = href
+                elif link_text == "detail info":
+                    record["_detail_href"] = href
+                elif link_text == "modify":
+                    record["_modify_href"] = href
             if record.get("_optical_href") or record.get("_config_href"):
                 results.append(record)
         return results
@@ -844,6 +848,73 @@ class OltSessionManager:
 
         return results
 
+    def fetch_wan_status_batch(
+        self, olt_short: str, items: list[dict[str, str]]
+    ) -> dict[str, dict[str, str]]:
+        """On-demand batch fetch of WAN connection status for a list of {key, config_href}."""
+        entry = self._get_entry_or_raise(olt_short)
+        client = self._ensure_client(entry)
+
+        valid_items: list[tuple[str, str]] = []
+        for item in items[:150]:
+            key = str(item.get("key") or "").strip()
+            href = str(item.get("config_href") or "").strip()
+            if not key or not href:
+                continue
+            try:
+                safe_href = validate_safe_relative_href(href, {"onuconfigsrv.html"})
+            except ValueError:
+                continue
+            valid_items.append((key, safe_href))
+
+        if not valid_items:
+            return {}
+
+        base_session = _clone_session(client.session)
+        results: dict[str, dict[str, str]] = {}
+
+        def fetch_one(key: str, safe_cfg: str) -> tuple[str, str]:
+            sess = _clone_session(base_session)
+            try:
+                cfg_url = urljoin(client.list_url, safe_cfg)
+                cfg_resp = olt_v6.request_page(
+                    sess, "GET", cfg_url, headers={"Referer": client.list_url}, timeout=_RX_FETCH_TIMEOUT
+                )
+                if _is_session_lost_html(cfg_resp.text):
+                    return key, "—"
+                wan_url = olt_v6.find_tab_url(cfg_resp.text, cfg_resp.url, "WAN")
+                if not wan_url:
+                    return key, "—"
+                wan_resp = olt_v6.request_page(
+                    sess, "GET", wan_url, headers={"Referer": cfg_resp.url}, timeout=_RX_FETCH_TIMEOUT
+                )
+                if _is_session_lost_html(wan_resp.text):
+                    return key, "—"
+                wan_entries = olt_v6.parse_wan_table(wan_resp.text)
+                if not wan_entries:
+                    return key, "None"
+                statuses = [str(w.get("Status") or "").strip() for w in wan_entries if w.get("Status")]
+                if any(s.lower() == "connected" for s in statuses):
+                    return key, "Connected"
+                if statuses:
+                    return key, statuses[0]
+                return key, "Unknown"
+            except Exception:
+                return key, "—"
+            finally:
+                sess.close()
+
+        try:
+            with ThreadPoolExecutor(max_workers=_RX_FETCH_WORKERS) as pool:
+                futs = [pool.submit(fetch_one, k, h) for k, h in valid_items]
+                for fut in as_completed(futs):
+                    key, wan_status = fut.result()
+                    results[key] = {"wan_status": wan_status}
+        finally:
+            base_session.close()
+
+        return results
+
     @staticmethod
     def _row_to_item(
         entry: ManagedOlt,
@@ -858,6 +929,8 @@ class OltSessionManager:
         deactivate_href = row.get("_deactivate_href")
         activate_href = row.get("_activate_href")
         delete_href = row.get("_delete_href")
+        detail_href = row.get("_detail_href")
+        modify_href = row.get("_modify_href")
 
         pon_from_id, onu_from_id = _extract_pon_and_onu_from_onu_id(onu_id_str)
         pon_from_href, onu_from_href = _parse_pon_and_onu_from_href(
@@ -882,8 +955,11 @@ class OltSessionManager:
             "status": str(row.get("Status", "")),
             "rx_optical_level": "Not reported",
             "rx_dbm": None,
+            "wan_status": None,
             "optical_href": optical_href,
             "config_href": config_href,
+            "detail_href": detail_href,
+            "modify_href": modify_href,
             "reboot_href": reboot_href,
             "deactivate_href": deactivate_href,
             "activate_href": activate_href,
@@ -1184,6 +1260,8 @@ class OltSessionManager:
         deactivate_href: str | None = None,
         activate_href: str | None = None,
         delete_href: str | None = None,
+        detail_href: str | None = None,
+        modify_href: str | None = None,
         description: str | None = None,
         pon_port: str | None = None,
         onu_id: str | None = None,
@@ -1373,6 +1451,24 @@ class OltSessionManager:
                 "activate_href": safe_activate,
                 "delete_href": safe_delete,
                 "config_href": safe_config,
+                "detail_href": (
+                    validate_safe_relative_href(detail_href, {"onudetail.html"})
+                    if detail_href
+                    else (
+                        f"onudetail.html?ponid={pon_from_id}&onuid={onu_from_id}"
+                        if pon_from_id and onu_from_id
+                        else None
+                    )
+                ),
+                "modify_href": (
+                    validate_safe_relative_href(modify_href, {"onumodify.html"})
+                    if modify_href
+                    else (
+                        f"onumodify.html?ponid={pon_from_id}&onuid={onu_from_id}"
+                        if pon_from_id and onu_from_id
+                        else None
+                    )
+                ),
                 "warnings": notes,
             }
 
@@ -1469,434 +1565,6 @@ class OltSessionManager:
                 "success": True,
                 "action": action.strip().lower(),
                 "olt_short": entry.short_name,
-                "message": msg,
-                "alert_text": alert_text,
-            }
-
-        try:
-            return execute_once()
-        except SessionExpiredError:
-            self._ensure_client(entry, force_reconnect=True)
-            return execute_once()
-
-    def update_wan_pppoe(
-        self,
-        olt_short: str,
-        *,
-        config_href: str,
-        old_index: str,
-        new_username: str,
-        new_password: str,
-    ) -> dict[str, Any]:
-        """Execute the Syrotech OLT WAN PPPoE edit workflow (steps a -> h):
-          a) Open ONU Config -> WAN tab
-          b) Select Mode = route (preserving existing VLAN/MTU/Service/Bind settings)
-          c) Select Connect Mode = PPPOE
-          d) Set Username & Password
-          e) Submit 'WAN Connect Parameter Configuration'
-          f) Verify the new entry appears in 'WAN Connect running-config'
-          g) Delete the older index row from 'WAN Connect running-config'
-          h) Submit 'WAN Connect running-config' Submit button (above Index header)
-        """
-        entry = self._get_entry_or_raise(olt_short)
-        safe_config = validate_safe_relative_href(config_href, {"onuconfigsrv.html"})
-
-        cleaned_user = new_username.strip()
-        if not cleaned_user or len(cleaned_user) > 64:
-            raise ValueError("PPPoE Username must be between 1 and 64 characters.")
-        if not new_password or len(new_password) > 64:
-            raise ValueError("PPPoE Password must be between 1 and 64 characters.")
-
-        def same_origin_check(origin: str, target_url: str) -> None:
-            b = urlsplit(origin)
-            t = urlsplit(target_url)
-            if (t.scheme, t.netloc) != (b.scheme, b.netloc):
-                raise ValueError("Refused cross-origin WAN form action.")
-
-        def find_select_option_value(select: Tag, *wanted_labels: str) -> str | None:
-            options = select.find_all("option")
-            # Respect caller priority order (e.g. existing 'Tag' MUST win over fallback 'Disable')
-            for wanted in wanted_labels:
-                target = wanted.strip().casefold()
-                if not target:
-                    continue
-                for opt in options:
-                    txt = olt_v6.clean_text(opt.get_text(" ", strip=True)).casefold()
-                    val = str(opt.get("value", "")).strip()
-                    if txt == target or val.casefold() == target:
-                        return val if val != "" else olt_v6.clean_text(opt.get_text(" ", strip=True))
-            for wanted in wanted_labels:
-                target = wanted.strip().casefold()
-                if not target:
-                    continue
-                for opt in options:
-                    txt = olt_v6.clean_text(opt.get_text(" ", strip=True)).casefold()
-                    if target in txt:
-                        return str(opt.get("value", olt_v6.clean_text(opt.get_text(" ", strip=True))))
-            return None
-
-        def parse_running_config_rows(html: str) -> tuple[Tag | None, list[dict[str, Any]]]:
-            soup = BeautifulSoup(html, "html.parser")
-            for table in soup.find_all("table"):
-                rows = table.find_all("tr")
-                if len(rows) < 2:
-                    continue
-                headings = [
-                    olt_v6.clean_text(c.get_text(" ", strip=True)).casefold()
-                    for c in rows[0].find_all(["td", "th"], recursive=False)
-                ]
-                if not any("running-config" in h for h in headings):
-                    continue
-                idx_col = next((i for i, h in enumerate(headings) if h == "index"), 0)
-                cfg_col = next((i for i, h in enumerate(headings) if "running-config" in h), 1)
-                del_col = next((i for i, h in enumerate(headings) if "delete" in h), len(headings) - 1)
-                parsed: list[dict[str, Any]] = []
-                for row in rows[1:]:
-                    cells = row.find_all(["td", "th"], recursive=False)
-                    if len(cells) <= max(idx_col, cfg_col):
-                        continue
-                    row_idx = olt_v6.clean_text(cells[idx_col].get_text(" ", strip=True))
-                    cfg_blob = olt_v6.clean_text(cells[cfg_col].get_text(" ", strip=True))
-                    if not row_idx or not cfg_blob:
-                        continue
-                    del_cell = cells[del_col] if del_col < len(cells) else cells[-1]
-                    del_href: str | None = None
-                    del_onclick = ""
-                    link = del_cell.find("a")
-                    if isinstance(link, Tag):
-                        raw_href = str(link.get("href") or "").strip()
-                        del_onclick = str(link.get("onclick") or "")
-                        if raw_href and not raw_href.lower().startswith(("javascript:", "#")):
-                            del_href = raw_href
-                        elif raw_href:
-                            del_onclick = del_onclick + " " + raw_href
-                    if not del_href:
-                        clickable = del_cell.find(["img", "input", "button", "a"])
-                        if isinstance(clickable, Tag):
-                            del_onclick = (del_onclick + " " + str(clickable.get("onclick") or "")).strip()
-                            js_url = olt_v6.extract_url_from_js(del_onclick)
-                            if js_url:
-                                del_href = js_url
-                    kv = olt_v6.parse_kv_config_blob(cfg_blob)
-                    parsed.append(
-                        {
-                            "index": row_idx,
-                            "blob": cfg_blob,
-                            "kv": kv,
-                            "delete_href": del_href,
-                            "delete_onclick": del_onclick,
-                        }
-                    )
-                return table, parsed
-            return None, []
-
-        def find_submit_control(container: Tag) -> Tag | None:
-            for ctrl in container.find_all(["input", "button"]):
-                if ctrl.name == "input":
-                    kind = str(ctrl.get("type", "text")).lower()
-                    val = olt_v6.clean_text(str(ctrl.get("value", ""))).casefold()
-                    if kind in {"submit", "button"} and val in {"submit", "commit", "apply", "save"}:
-                        return ctrl
-                else:
-                    val = olt_v6.clean_text(ctrl.get_text(" ", strip=True)).casefold()
-                    if val in {"submit", "commit", "apply", "save"}:
-                        return ctrl
-            return None
-
-        def execute_once() -> dict[str, Any]:
-            client = self._ensure_client(entry)
-            config_url = urljoin(client.list_url, safe_config)
-
-            try:
-                with entry.lock:
-                    # (a) Open ONU Config -> WAN tab
-                    cfg_resp = olt_v6.request_page(
-                        client.session, "GET", config_url, headers={"Referer": client.list_url}
-                    )
-                    if _is_session_lost_html(cfg_resp.text):
-                        raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
-
-                    wan_url = olt_v6.find_tab_url(cfg_resp.text, cfg_resp.url, "WAN")
-                    if not wan_url:
-                        raise UpstreamOltError("Could not find WAN tab on ONU Config page.")
-
-                    wan_resp = olt_v6.request_page(
-                        client.session, "GET", wan_url, headers={"Referer": cfg_resp.url}
-                    )
-                    if _is_session_lost_html(wan_resp.text):
-                        raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
-
-                    soup = BeautifulSoup(wan_resp.text, "html.parser")
-                    _, existing_running = parse_running_config_rows(wan_resp.text)
-
-                    # Find the matching old running-config entry so we preserve VLAN/MTU/Service/Bind
-                    target_old_index = old_index.strip()
-                    old_row = next(
-                        (r for r in existing_running if r["index"] == target_old_index),
-                        existing_running[0] if existing_running else None,
-                    )
-                    old_kv: dict[str, str] = old_row["kv"] if old_row else {}
-                    if old_row and not target_old_index:
-                        target_old_index = old_row["index"]
-
-                    # Locate the 'WAN Connect Parameter Configuration' form
-                    mode_select = olt_v6.labeled_control(soup, "Mode", ("select",))
-                    param_form = mode_select.find_parent("form") if isinstance(mode_select, Tag) else None
-                    if not isinstance(param_form, Tag):
-                        wan_idx_sel = olt_v6.labeled_control(soup, "WAN Index", ("select",))
-                        param_form = wan_idx_sel.find_parent("form") if isinstance(wan_idx_sel, Tag) else None
-                    if not isinstance(param_form, Tag):
-                        raise UpstreamOltError(
-                            "Could not locate 'WAN Connect Parameter Configuration' form."
-                        )
-
-                    # (b) Ensure WAN Index = NEW & Mode = route
-                    overrides: dict[str, str] = {}
-                    wan_idx_sel = olt_v6.labeled_control(param_form, "WAN Index", ("select",))
-                    if isinstance(wan_idx_sel, Tag) and wan_idx_sel.get("name"):
-                        new_val = find_select_option_value(wan_idx_sel, "NEW")
-                        if new_val is not None:
-                            overrides[str(wan_idx_sel.get("name"))] = new_val
-
-                    mode_sel = olt_v6.labeled_control(param_form, "Mode", ("select",))
-                    if isinstance(mode_sel, Tag) and mode_sel.get("name"):
-                        route_val = find_select_option_value(mode_sel, "route", "Route")
-                        if route_val is not None:
-                            overrides[str(mode_sel.get("name"))] = route_val
-
-                    # Preserve IP Version, PPPoE Proxy, PPPoE Mode, Nat Enable, VLAN Mode/ID/Cos, MTU, QOS, Service Mode
-                    def copy_select(label: str, *fallback_vals: str) -> None:
-                        sel = olt_v6.labeled_control(param_form, label, ("select",))
-                        if not isinstance(sel, Tag) or not sel.get("name"):
-                            return
-                        chosen = find_select_option_value(sel, *[v for v in fallback_vals if v])
-                        if chosen is not None:
-                            overrides[str(sel.get("name"))] = chosen
-
-                    def copy_input(label: str, value: str) -> None:
-                        inp = olt_v6.labeled_control(param_form, label, ("input",))
-                        if isinstance(inp, Tag) and inp.get("name") and value != "":
-                            overrides[str(inp.get("name"))] = value
-
-                    # (c) Connect Mode = PPPOE
-                    copy_select("IP Version", olt_v6.get_ci(old_kv, "IP Version"), "ipv4")
-                    copy_select("Connect Mode", "PPPOE", "pppoe")
-                    copy_select("PPPoE Proxy", olt_v6.get_ci(old_kv, "PPPOE Proxy"), "Disable")
-                    copy_select("PPPOE Mode", olt_v6.get_ci(old_kv, "mode"), "Auto Connect", "auto")
-                    copy_select("Nat Enable", olt_v6.get_ci(old_kv, "Nat"), "Enable")
-                    copy_select("VLAN Mode", olt_v6.get_ci(old_kv, "VLAN Mode"), "Disable")
-                    copy_select("QOS Enable", olt_v6.get_ci(old_kv, "QoS Enable"), "Disable")
-                    copy_select("Service Mode", olt_v6.get_ci(old_kv, "Service Mode"), "Internet")
-
-                    copy_input("Server Name", olt_v6.get_ci(old_kv, "serverName"))
-                    copy_input("VLAN ID", olt_v6.get_ci(old_kv, "VLAN ID"))
-                    copy_input("VLAN Cos", olt_v6.get_ci(old_kv, "VLAN Cos"))
-                    copy_input("MTU", olt_v6.get_ci(old_kv, "MTU") or "1492")
-
-                    # (d) Set new Username & Password
-                    user_inp = olt_v6.labeled_control(param_form, "Username", ("input",)) or olt_v6.labeled_control(
-                        param_form, "UserName", ("input",)
-                    )
-                    pwd_inp = olt_v6.labeled_control(param_form, "Password", ("input",))
-                    if not isinstance(pwd_inp, Tag):
-                        pwd_inp = param_form.find("input", attrs={"type": re.compile(r"^password$", re.I)})
-
-                    if not isinstance(user_inp, Tag) or not user_inp.get("name"):
-                        raise UpstreamOltError("Could not locate PPPoE Username input field on WAN form.")
-                    if not isinstance(pwd_inp, Tag) or not pwd_inp.get("name"):
-                        raise UpstreamOltError("Could not locate PPPoE Password input field on WAN form.")
-
-                    overrides[str(user_inp.get("name"))] = cleaned_user
-                    overrides[str(pwd_inp.get("name"))] = new_password
-
-                    # (e) Submit 'WAN Connect Parameter Configuration'
-                    stage_submit = find_submit_control(param_form)
-                    stage_who = olt_v6.extract_whichfun_value(stage_submit)
-                    if stage_who is not None:
-                        overrides["who"] = stage_who
-
-                    payload = olt_v6.form_payload(param_form, overrides, stage_submit)
-
-                    # Preserve existing Port Binding checkboxes if present in old_kv
-                    old_bind = olt_v6.extract_bind_from_kv(old_kv)
-                    if old_bind:
-                        wanted_binds = {b.strip().casefold() for b in old_bind.split(",") if b.strip()}
-                        bind_row = olt_v6.label_row(param_form, "Port Binding")
-                        if isinstance(bind_row, Tag):
-                            # Remove any existing checked boxes first so we mirror old_bind exactly
-                            bind_names = set()
-                            for cb in bind_row.find_all("input", attrs={"type": re.compile(r"^checkbox$", re.I)}):
-                                if cb.get("name"):
-                                    bind_names.add(str(cb.get("name")))
-                            payload = [(k, v) for k, v in payload if k not in bind_names]
-                            for cb in bind_row.find_all("input", attrs={"type": re.compile(r"^checkbox$", re.I)}):
-                                name = str(cb.get("name") or "")
-                                if not name:
-                                    continue
-                                lbl = ""
-                                if cb.next_sibling and isinstance(cb.next_sibling, str):
-                                    lbl = olt_v6.clean_text(cb.next_sibling)
-                                if not lbl and cb.get("id"):
-                                    lab = soup.find("label", attrs={"for": cb.get("id")})
-                                    if isinstance(lab, Tag):
-                                        lbl = olt_v6.clean_text(lab.get_text(" ", strip=True))
-                                if lbl.casefold() in wanted_binds or str(cb.get("value") or "").casefold() in wanted_binds:
-                                    payload.append((name, str(cb.get("value") or "on")))
-
-                    stage_action = urljoin(wan_resp.url, str(param_form.get("action") or wan_resp.url))
-                    same_origin_check(client.origin, stage_action)
-                    stage_method = str(param_form.get("method", "post")).lower()
-                    if stage_method == "get":
-                        staged_resp = olt_v6.request_page(
-                            client.session, "GET", stage_action, params=payload, headers={"Referer": wan_resp.url}
-                        )
-                    else:
-                        staged_resp = olt_v6.request_page(
-                            client.session, "POST", stage_action, data=payload, headers={"Referer": wan_resp.url}
-                        )
-                    if _is_session_lost_html(staged_resp.text):
-                        raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
-
-                    # (f) Verify the new entry appears in 'WAN Connect running-config'
-                    run_table, new_running = parse_running_config_rows(staged_resp.text)
-                    new_entry = next(
-                        (
-                            r
-                            for r in new_running
-                            if olt_v6.get_ci(r["kv"], "UserName", "Username").casefold() == cleaned_user.casefold()
-                            and r["index"] != target_old_index
-                        ),
-                        None,
-                    )
-                    if new_entry is None:
-                        # Re-fetch WAN page once in case the POST redirected or returned a JS alert wrapper
-                        check_resp = olt_v6.request_page(
-                            client.session, "GET", wan_url, headers={"Referer": staged_resp.url}
-                        )
-                        if not _is_session_lost_html(check_resp.text):
-                            staged_resp = check_resp
-                            run_table, new_running = parse_running_config_rows(staged_resp.text)
-                            new_entry = next(
-                                (
-                                    r
-                                    for r in new_running
-                                    if olt_v6.get_ci(r["kv"], "UserName", "Username").casefold() == cleaned_user.casefold()
-                                    and r["index"] != target_old_index
-                                ),
-                                None,
-                            )
-
-                    if new_entry is None:
-                        # Check if the OLT updated the SAME index in place
-                        updated_same = next(
-                            (
-                                r
-                                for r in new_running
-                                if olt_v6.get_ci(r["kv"], "UserName", "Username").casefold() == cleaned_user.casefold()
-                            ),
-                            None,
-                        )
-                        if updated_same is None:
-                            alert_m = re.search(r"""alert\s*\(\s*['"]([^'"]+)['"]\s*\)""", staged_resp.text, re.I)
-                            extra = f" OLT message: {alert_m.group(1)}" if alert_m else ""
-                            raise UpstreamOltError(
-                                "New PPPoE entry did not appear in 'WAN Connect running-config'; "
-                                f"old index was NOT deleted for safety.{extra}"
-                            )
-                        # Updated in-place — skip deleting old index, proceed to step (h) commit
-                        deleted_old = False
-                        after_del_resp = staged_resp
-                    else:
-                        # (g) Delete the older index row from 'WAN Connect running-config'
-                        old_after_stage = next((r for r in new_running if r["index"] == target_old_index), None)
-                        deleted_old = False
-                        after_del_resp = staged_resp
-                        if old_after_stage and old_after_stage.get("delete_href"):
-                            del_url = urljoin(staged_resp.url, str(old_after_stage["delete_href"]))
-                            same_origin_check(client.origin, del_url)
-                            after_del_resp = olt_v6.request_page(
-                                client.session, "GET", del_url, headers={"Referer": staged_resp.url}
-                            )
-                            if _is_session_lost_html(after_del_resp.text):
-                                raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
-                            deleted_old = True
-                        elif old_after_stage and old_after_stage.get("delete_onclick") and isinstance(run_table, Tag):
-                            del_form = run_table.find_parent("form")
-                            who_m = re.search(r"whichfun\d*\(\s*['\"]?(\d+)['\"]?\s*\)", old_after_stage["delete_onclick"], re.I)
-                            if isinstance(del_form, Tag) and who_m:
-                                del_overrides = {"who": who_m.group(1), "index": target_old_index}
-                                del_payload = olt_v6.form_payload(del_form, del_overrides, None)
-                                del_action = urljoin(staged_resp.url, str(del_form.get("action") or staged_resp.url))
-                                same_origin_check(client.origin, del_action)
-                                del_method = str(del_form.get("method", "post")).lower()
-                                after_del_resp = (
-                                    olt_v6.request_page(
-                                        client.session, "GET", del_action, params=del_payload, headers={"Referer": staged_resp.url}
-                                    )
-                                    if del_method == "get"
-                                    else olt_v6.request_page(
-                                        client.session, "POST", del_action, data=del_payload, headers={"Referer": staged_resp.url}
-                                    )
-                                )
-                                deleted_old = True
-                        if old_after_stage and not deleted_old:
-                            raise UpstreamOltError(
-                                f"New PPPoE entry staged, but could not trigger Delete for old index #{target_old_index}. "
-                                "Please delete the old index and click Submit in the OLT web UI."
-                            )
-
-                    # (h) Hit the 'Submit' button in 'WAN Connect running-config' (just above 'Index')
-                    commit_table, _ = parse_running_config_rows(after_del_resp.text)
-                    commit_form = commit_table.find_parent("form") if isinstance(commit_table, Tag) else None
-                    committed = False
-                    alert_text: str | None = None
-                    if isinstance(commit_form, Tag):
-                        commit_submit = find_submit_control(commit_form)
-                        commit_overrides: dict[str, str] = {}
-                        commit_who = olt_v6.extract_whichfun_value(commit_submit)
-                        if commit_who is not None:
-                            commit_overrides["who"] = commit_who
-                        commit_payload = olt_v6.form_payload(commit_form, commit_overrides, commit_submit)
-                        commit_action = urljoin(
-                            after_del_resp.url, str(commit_form.get("action") or after_del_resp.url)
-                        )
-                        same_origin_check(client.origin, commit_action)
-                        commit_method = str(commit_form.get("method", "post")).lower()
-                        final_resp = (
-                            olt_v6.request_page(
-                                client.session, "GET", commit_action, params=commit_payload, headers={"Referer": after_del_resp.url}
-                            )
-                            if commit_method == "get"
-                            else olt_v6.request_page(
-                                client.session, "POST", commit_action, data=commit_payload, headers={"Referer": after_del_resp.url}
-                            )
-                        )
-                        if _is_session_lost_html(final_resp.text):
-                            raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
-                        alert_match = re.search(r"""alert\s*\(\s*['"]([^'"]+)['"]\s*\)""", final_resp.text, re.I)
-                        alert_text = alert_match.group(1) if alert_match else None
-                        committed = True
-                    else:
-                        alert_match = re.search(r"""alert\s*\(\s*['"]([^'"]+)['"]\s*\)""", after_del_resp.text, re.I)
-                        alert_text = alert_match.group(1) if alert_match else None
-                        raise UpstreamOltError(
-                            "New PPPoE entry staged (and old index removed), but could not locate "
-                            "the 'WAN Connect running-config' Submit button. Please click Submit in the OLT web UI."
-                        )
-            except RequestException as exc:
-                raise UpstreamOltError(
-                    f"Failed updating WAN PPPoE on OLT {entry.short_name}: {exc}"
-                ) from exc
-
-            msg = f"WAN PPPoE updated to '{cleaned_user}' on OLT {entry.short_name}."
-            if alert_text:
-                msg = f"{msg} OLT Response: {alert_text}"
-            return {
-                "success": True,
-                "olt_short": entry.short_name,
-                "username": cleaned_user,
-                "deleted_old_index": target_old_index if deleted_old else None,
-                "committed": committed,
                 "message": msg,
                 "alert_text": alert_text,
             }
@@ -2045,6 +1713,137 @@ class OltSessionManager:
                 "message": msg,
                 "alert_text": alert_text,
             }
+
+        try:
+            return execute_once()
+        except SessionExpiredError:
+            self._ensure_client(entry, force_reconnect=True)
+            return execute_once()
+
+    def update_onu_name(
+        self,
+        olt_short: str,
+        *,
+        detail_href: str | None = None,
+        modify_href: str | None = None,
+        new_name: str,
+    ) -> dict[str, Any]:
+        """Update ONU description/name via the OLT's 'Detail Info' page (fallback: 'Modify')."""
+        entry = self._get_entry_or_raise(olt_short)
+        cleaned_name = new_name.strip()
+        if not cleaned_name or len(cleaned_name) > 64:
+            raise ValueError("ONU Name must be between 1 and 64 characters.")
+
+        candidate_hrefs: list[str] = []
+        if detail_href:
+            candidate_hrefs.append(validate_safe_relative_href(detail_href, {"onudetail.html", "onumodify.html"}))
+        if modify_href:
+            safe_mod = validate_safe_relative_href(modify_href, {"onumodify.html", "onudetail.html"})
+            if safe_mod not in candidate_hrefs:
+                candidate_hrefs.append(safe_mod)
+        if not candidate_hrefs:
+            raise ValueError("No Detail Info or Modify link available for this ONU.")
+
+        def find_name_input(form: Tag) -> Tag | None:
+            for lbl in ("Description", "Descriptions", "ONU Description", "ONU Name", "Name", "Desc", "Alias"):
+                ctrl = olt_v6.labeled_control(form, lbl, ("input",))
+                if isinstance(ctrl, Tag) and ctrl.get("name"):
+                    kind = str(ctrl.get("type", "text")).lower()
+                    if kind in {"text", ""}:
+                        return ctrl
+            for inp in form.find_all("input"):
+                kind = str(inp.get("type", "text")).lower()
+                name_attr = str(inp.get("name") or "").lower()
+                if kind in {"text", ""} and any(k in name_attr for k in ("desc", "onuname", "onu_name", "name", "alias")):
+                    return inp
+            return None
+
+        def find_save_submit(form: Tag) -> Tag | None:
+            for ctrl in form.find_all(["input", "button"]):
+                if ctrl.name == "input":
+                    kind = str(ctrl.get("type", "text")).lower()
+                    val = olt_v6.clean_text(str(ctrl.get("value", ""))).casefold()
+                    if kind in {"submit", "button"} and val in {"save", "submit", "apply", "commit", "modify", "ok", "set", "update"}:
+                        return ctrl
+                else:
+                    val = olt_v6.clean_text(ctrl.get_text(" ", strip=True)).casefold()
+                    if val in {"save", "submit", "apply", "commit", "modify", "ok", "set", "update"}:
+                        return ctrl
+            return None
+
+        def execute_once() -> dict[str, Any]:
+            client = self._ensure_client(entry)
+            last_problem = "Could not find an editable ONU Name form."
+            try:
+                with entry.lock:
+                    for rel_href in candidate_hrefs:
+                        page_url = urljoin(client.list_url, rel_href)
+                        resp = olt_v6.request_page(
+                            client.session, "GET", page_url, headers={"Referer": client.list_url}
+                        )
+                        if _is_session_lost_html(resp.text):
+                            raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
+
+                        soup = BeautifulSoup(resp.text, "html.parser")
+                        target_form: Tag | None = None
+                        target_input: Tag | None = None
+                        for form in soup.find_all("form"):
+                            inp = find_name_input(form)
+                            if inp is not None:
+                                target_form = form
+                                target_input = inp
+                                break
+
+                        if target_form is None or target_input is None:
+                            last_problem = f"No editable Name/Description input found on {rel_href}."
+                            continue
+
+                        overrides = {str(target_input.get("name")): cleaned_name}
+                        submit_ctrl = find_save_submit(target_form)
+                        who_val = olt_v6.extract_whichfun_value(submit_ctrl)
+                        if who_val is not None:
+                            overrides["who"] = who_val
+
+                        payload = olt_v6.form_payload(target_form, overrides, submit_ctrl)
+                        action_url = urljoin(resp.url, str(target_form.get("action") or resp.url))
+
+                        base_origin = urlsplit(client.origin)
+                        target_origin = urlsplit(action_url)
+                        if (target_origin.scheme, target_origin.netloc) != (base_origin.scheme, base_origin.netloc):
+                            raise ValueError("Refused cross-origin ONU name form action.")
+
+                        method = str(target_form.get("method", "post")).lower()
+                        headers = {"Referer": resp.url}
+                        if method == "get":
+                            submit_resp = olt_v6.request_page(
+                                client.session, "GET", action_url, params=payload, headers=headers
+                            )
+                        else:
+                            submit_resp = olt_v6.request_page(
+                                client.session, "POST", action_url, data=payload, headers=headers
+                            )
+
+                        if _is_session_lost_html(submit_resp.text):
+                            raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
+
+                        alert_match = re.search(r"""alert\s*\(\s*['"]([^'"]+)['"]\s*\)""", submit_resp.text, re.I)
+                        alert_text = alert_match.group(1) if alert_match else None
+                        msg = f"ONU name updated to '{cleaned_name}' on OLT {entry.short_name}."
+                        if alert_text:
+                            msg = f"{msg} OLT Response: {alert_text}"
+                        return {
+                            "success": True,
+                            "olt_short": entry.short_name,
+                            "name": cleaned_name,
+                            "message": msg,
+                            "alert_text": alert_text,
+                        }
+            except RequestException as exc:
+                raise UpstreamOltError(
+                    f"Failed updating ONU name on OLT {entry.short_name}: {exc}"
+                ) from exc
+
+            raise UpstreamOltError(last_problem)
 
         try:
             return execute_once()

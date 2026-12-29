@@ -7,11 +7,12 @@ import type {
   OnuActionType,
   OnuDetails,
   OnuMatch,
+  OnuNameUpdateResponse,
   OnuNote,
   PortOnusResponse,
   RxBatchResponse,
   SearchResponse,
-  WanUpdateResponse,
+  WanStatusBatchResponse,
   WifiUpdateResponse,
 } from "../types";
 import { clearToken, loadServerUrl, loadToken } from "./storage";
@@ -167,11 +168,24 @@ export async function fetchRxBatch(
   return data;
 }
 
+export async function fetchWanStatusBatch(
+  oltShort: string,
+  items: { key: string; config_href: string }[]
+): Promise<WanStatusBatchResponse> {
+  const { data } = await api.post<WanStatusBatchResponse>("/api/onus/wan-status", {
+    olt_short: oltShort,
+    items,
+  });
+  return data;
+}
+
 export async function getOnuDetails(match: OnuMatch): Promise<OnuDetails> {
   const { data } = await api.post<OnuDetails>("/api/onus/details", {
     olt_short: match.olt_short,
     optical_href: match.optical_href,
     config_href: match.config_href,
+    detail_href: match.detail_href ?? null,
+    modify_href: match.modify_href ?? null,
     reboot_href: match.reboot_href,
     deactivate_href: match.deactivate_href ?? null,
     activate_href: match.activate_href ?? null,
@@ -180,6 +194,19 @@ export async function getOnuDetails(match: OnuMatch): Promise<OnuDetails> {
     pon_port: match.pon_port,
     onu_id: match.onu_id,
     status: match.status,
+  });
+  return data;
+}
+
+export async function updateOnuName(payload: {
+  olt_short: string;
+  detail_href?: string | null;
+  modify_href?: string | null;
+  name: string;
+}): Promise<OnuNameUpdateResponse> {
+  const { data } = await api.post<OnuNameUpdateResponse>("/api/onus/name/update", {
+    ...payload,
+    confirm: true,
   });
   return data;
 }
@@ -195,24 +222,6 @@ export async function executeOnuAction(
     action_href: actionHref,
     confirm: true,
   });
-  return data;
-}
-
-export async function updateWanCredentials(payload: {
-  olt_short: string;
-  config_href: string;
-  old_index: string;
-  username: string;
-  password: string;
-}): Promise<WanUpdateResponse> {
-  const { data } = await api.post<WanUpdateResponse>(
-    "/api/onus/wan/update",
-    {
-      ...payload,
-      confirm: true,
-    },
-    { timeout: 60000 }
-  );
   return data;
 }
 

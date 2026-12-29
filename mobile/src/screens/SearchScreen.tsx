@@ -20,10 +20,11 @@ import {
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import Toast from "react-native-toast-message";
-import { OnuTable, formatShortOnuId } from "../components/OnuTable";
+import { OnuTable, formatShortOnuId, type OnuMetricMode } from "../components/OnuTable";
 import {
   extractApiError,
   fetchRxBatch,
+  fetchWanStatusBatch,
   getOltStatus,
   getPortOnus,
   reconnectOlts,
@@ -94,9 +95,12 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
   const [recentOnus, setRecentOnus] = useState<OnuMatch[]>([]);
   const [recentModalVisible, setRecentModalVisible] = useState(false);
 
-  // RX Toggle (OFF by default for low latency) + Sort Toggles
-  const [showRx, setShowRx] = useState(false);
+  // Mutually exclusive RX / WAN / none toggle (default "none" for low latency) + Sort
+  const [metricMode, setMetricMode] = useState<OnuMetricMode>("none");
+  const showRx = metricMode === "rx";
+  const showWan = metricMode === "wan";
   const [loadingRx, setLoadingRx] = useState(false);
+  const [loadingWan, setLoadingWan] = useState(false);
   const [offlineFirst, setOfflineFirst] = useState(false);
   const [sortByRx, setSortByRx] = useState(false);
 
@@ -207,6 +211,36 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
     []
   );
 
+  const populateWanForOltItems = useCallback(
+    async (oltShort: string, items: OnuMatch[]): Promise<Record<string, { wan_status: string }>> => {
+      const missing = items.filter(
+        (it) => it.olt_short === oltShort && it.config_href && !it.wan_status
+      );
+      if (missing.length === 0) return {};
+      const resp = await fetchWanStatusBatch(
+        oltShort,
+        missing.map((m) => ({ key: m.onu_id, config_href: String(m.config_href) }))
+      );
+      return resp.statuses || {};
+    },
+    []
+  );
+
+  const applyWanStatuses = useCallback(
+    (
+      list: OnuMatch[],
+      oltShort: string,
+      statuses: Record<string, { wan_status: string }>
+    ): OnuMatch[] =>
+      list.map((item) => {
+        if (item.olt_short !== oltShort) return item;
+        const hit = statuses[item.onu_id];
+        if (!hit) return item;
+        return { ...item, wan_status: hit.wan_status };
+      }),
+    []
+  );
+
   const loadPortView = useCallback(
     async (olt: "200" | "201", ponid: number, forceRefresh = false) => {
       const cacheKey = `${olt}:${ponid}`;
@@ -263,12 +297,12 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
 
   const handleToggleRx = useCallback(
     async (enabled: boolean) => {
-      setShowRx(enabled);
       if (!enabled) {
+        setMetricMode("none");
         setSortByRx(false);
         return;
       }
-
+      setMetricMode("rx");
       setLoadingRx(true);
       try {
         if (isSearchMode) {
@@ -300,6 +334,47 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
       }
     },
     [isSearchMode, groups, browseOlt, browsePort, portOnus, populateRxForOltItems, applyRxReadings]
+  );
+
+  const handleToggleWan = useCallback(
+    async (enabled: boolean) => {
+      if (!enabled) {
+        setMetricMode("none");
+        return;
+      }
+      setSortByRx(false);
+      setMetricMode("wan");
+      setLoadingWan(true);
+      try {
+        if (isSearchMode) {
+          const nextGroups: SearchGroup[] = [];
+          for (const g of groups) {
+            const statuses = await populateWanForOltItems(g.olt_short, g.matches);
+            const updatedMatches =
+              Object.keys(statuses).length > 0
+                ? applyWanStatuses(g.matches, g.olt_short, statuses)
+                : g.matches;
+            nextGroups.push({ ...g, matches: updatedMatches });
+          }
+          setGroups(nextGroups);
+        } else {
+          const statuses = await populateWanForOltItems(browseOlt, portOnus);
+          if (Object.keys(statuses).length > 0) {
+            const updated = applyWanStatuses(portOnus, browseOlt, statuses);
+            setPortOnus(updated);
+            const key = `${browseOlt}:${browsePort}`;
+            if (portCacheRef.current[key]) {
+              portCacheRef.current[key] = { ...portCacheRef.current[key], onus: updated };
+            }
+          }
+        }
+      } catch (err) {
+        Toast.show({ type: "error", text1: "WAN fetch failed", text2: extractApiError(err) });
+      } finally {
+        setLoadingWan(false);
+      }
+    },
+    [isSearchMode, groups, browseOlt, browsePort, portOnus, populateWanForOltItems, applyWanStatuses]
   );
 
   const runSearch = useCallback(
@@ -580,17 +655,30 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
           </View>
         )}
 
-        {/* Controls Bar: RX Toggle + Sort Offline First + Sort RX (only when RX ON) */}
+        {/* Controls Bar: RX Toggle | WAN Toggle | Offline First | Sort RX (when RX ON) */}
         <View style={styles.toolsRow}>
-          <View style={[styles.rxTogglePill, { backgroundColor: theme.surface, borderColor: theme.border }]}>
-            <Text style={{ color: theme.text, fontSize: 12, fontWeight: "700" }}>RX</Text>
+          <View style={[styles.rxTogglePill, { backgroundColor: theme.surface, borderColor: showRx ? theme.primary : theme.border }]}>
+            <Text style={{ color: showRx ? theme.primary : theme.text, fontSize: 12, fontWeight: "700" }}>RX</Text>
             {loadingRx ? (
               <ActivityIndicator size="small" color={theme.primary} style={{ marginHorizontal: 6 }} />
             ) : (
               <Switch
                 value={showRx}
                 onValueChange={handleToggleRx}
-                style={{ transform: [{ scaleX: 0.8 }, { scaleY: 0.8 }] }}
+                style={{ transform: [{ scaleX: 0.78 }, { scaleY: 0.78 }] }}
+              />
+            )}
+          </View>
+
+          <View style={[styles.rxTogglePill, { backgroundColor: theme.surface, borderColor: showWan ? theme.success : theme.border }]}>
+            <Text style={{ color: showWan ? theme.success : theme.text, fontSize: 12, fontWeight: "700" }}>WAN</Text>
+            {loadingWan ? (
+              <ActivityIndicator size="small" color={theme.success} style={{ marginHorizontal: 6 }} />
+            ) : (
+              <Switch
+                value={showWan}
+                onValueChange={handleToggleWan}
+                style={{ transform: [{ scaleX: 0.78 }, { scaleY: 0.78 }] }}
               />
             )}
           </View>
@@ -719,7 +807,7 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
                     <OnuTable
                       items={group.matches}
                       theme={theme}
-                      showRx={showRx}
+                      metricMode={metricMode}
                       onPressOnu={handleOpenOnu}
                       maxVisible={maxVis}
                       onShowMore={() =>
@@ -787,7 +875,7 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
               <OnuTable
                 items={sortedPortOnus}
                 theme={theme}
-                showRx={showRx}
+                metricMode={metricMode}
                 onPressOnu={handleOpenOnu}
                 emptyText={`No ONUs found on OLT ${browseOlt} PON${browsePort}.`}
               />

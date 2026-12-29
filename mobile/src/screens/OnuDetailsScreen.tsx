@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   TouchableOpacity,
   View,
 } from "react-native";
@@ -19,7 +22,7 @@ import { OpticalCard } from "../components/OpticalCard";
 import { WanBindCard } from "../components/WanBindCard";
 import { WanCard } from "../components/WanCard";
 import { WifiCard } from "../components/WifiCard";
-import { executeOnuAction, extractApiError, getOnuDetails } from "../services/api";
+import { executeOnuAction, extractApiError, getOnuDetails, updateOnuName } from "../services/api";
 import type { AppTheme } from "../theme";
 import type { OnuActionType, OnuDetails, OnuMatch } from "../types";
 
@@ -44,6 +47,10 @@ export function OnuDetailsScreen({ match, theme, onBack, onActionCompleted }: Pr
 
   const [notesVisible, setNotesVisible] = useState(false);
   const [infoVisible, setInfoVisible] = useState(false);
+  const [editNameVisible, setEditNameVisible] = useState(false);
+  const [draftOnuName, setDraftOnuName] = useState("");
+  const [savingName, setSavingName] = useState(false);
+  const [renamedTo, setRenamedTo] = useState<string | null>(null);
 
   const loadDetails = useCallback(
     async (isRefresh = false) => {
@@ -102,7 +109,45 @@ export function OnuDetailsScreen({ match, theme, onBack, onActionCompleted }: Pr
     }
   }
 
-  const onuName = details?.description || match.description;
+  async function handleSaveOnuName() {
+    const cleaned = draftOnuName.trim();
+    if (!cleaned || cleaned.length > 64) {
+      Toast.show({ type: "error", text1: "Invalid Name", text2: "Enter 1–64 characters." });
+      return;
+    }
+    const targetOlt = details?.olt_short || match.olt_short;
+    const detailHref = details?.detail_href || match.detail_href;
+    const modifyHref = details?.modify_href || match.modify_href;
+    setSavingName(true);
+    try {
+      const resp = await updateOnuName({
+        olt_short: targetOlt,
+        detail_href: detailHref,
+        modify_href: modifyHref,
+        name: cleaned,
+      });
+      setRenamedTo(cleaned);
+      setEditNameVisible(false);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
+      Toast.show({
+        type: "success",
+        text1: "ONU name updated",
+        text2: resp.alert_text || resp.message,
+      });
+      onActionCompleted?.(targetOlt, details?.pon_port || match.pon_port);
+    } catch (err) {
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => undefined);
+      Toast.show({
+        type: "error",
+        text1: "Rename failed",
+        text2: extractApiError(err),
+      });
+    } finally {
+      setSavingName(false);
+    }
+  }
+
+  const onuName = renamedTo || details?.description || match.description;
   const statusVal = details?.status || match.status;
   const isOnline = statusVal.toLowerCase() === "online";
   const shortId = formatShortOnuId(details?.onu_id || match.onu_id, details?.short_id || match.short_id);
@@ -123,7 +168,7 @@ export function OnuDetailsScreen({ match, theme, onBack, onActionCompleted }: Pr
 
   return (
     <View style={[styles.container, { backgroundColor: theme.bg }]}>
-      {/* Top Bar: Back + Clean ONU Name (no OLT tag) + Notes button */}
+      {/* Top Bar: Back + Clean ONU Name + Edit Name + Notes button */}
       <View style={styles.topBar}>
         <TouchableOpacity
           onPress={onBack}
@@ -134,6 +179,16 @@ export function OnuDetailsScreen({ match, theme, onBack, onActionCompleted }: Pr
         <Text style={[styles.topTitle, { color: theme.text }]} numberOfLines={1} selectable>
           {onuName}
         </Text>
+        <TouchableOpacity
+          onPress={() => {
+            setDraftOnuName(onuName);
+            setEditNameVisible(true);
+          }}
+          style={[styles.backBtn, { backgroundColor: theme.surface, borderColor: theme.border }]}
+          accessibilityLabel="Edit ONU name"
+        >
+          <Ionicons name="create-outline" size={18} color={theme.primary} />
+        </TouchableOpacity>
         <TouchableOpacity
           onPress={() => setNotesVisible(true)}
           style={[
@@ -269,13 +324,7 @@ export function OnuDetailsScreen({ match, theme, onBack, onActionCompleted }: Pr
               theme={theme}
             />
 
-            <WanCard
-              entries={details.wan}
-              oltShort={oltShort}
-              configHref={details.config_href || match.config_href}
-              theme={theme}
-              onUpdated={() => loadDetails(true)}
-            />
+            <WanCard entries={details.wan} theme={theme} />
 
             <WifiCard
               entries={details.wifi}
@@ -287,7 +336,7 @@ export function OnuDetailsScreen({ match, theme, onBack, onActionCompleted }: Pr
 
             <WanBindCard entries={details.wan} theme={theme} />
 
-            {/* Action Buttons: Delete | Deactivate / Activate | Reboot (Reboot & Delete swapped) */}
+            {/* Action Buttons: Delete | Deactivate / Activate | Reboot */}
             <View style={styles.actionsCard}>
               <View style={styles.actionGrid}>
                 {!!deleteHref && (
@@ -403,6 +452,56 @@ export function OnuDetailsScreen({ match, theme, onBack, onActionCompleted }: Pr
             ))}
           </View>
         </View>
+      </Modal>
+
+      {/* Edit ONU Name Modal (via Detail Info / fallback Modify) */}
+      <Modal
+        visible={editNameVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setEditNameVisible(false)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === "ios" ? "padding" : "height"}
+          style={styles.modalBackdrop}
+        >
+          <View style={[styles.infoDialog, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+            <Text style={[styles.infoTitle, { color: theme.text }]}>Edit ONU Name</Text>
+            <TextInput
+              value={draftOnuName}
+              onChangeText={setDraftOnuName}
+              placeholder="Enter customer / ONU name"
+              placeholderTextColor={theme.textMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              maxLength={64}
+              style={[
+                styles.nameInput,
+                { backgroundColor: theme.surfaceAlt, borderColor: theme.border, color: theme.text },
+              ]}
+            />
+            <View style={{ flexDirection: "row", gap: 10 }}>
+              <TouchableOpacity
+                onPress={() => setEditNameVisible(false)}
+                disabled={savingName}
+                style={[styles.modalBtn, { borderColor: theme.border, borderWidth: 1 }]}
+              >
+                <Text style={{ color: theme.text, fontWeight: "700" }}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={handleSaveOnuName}
+                disabled={savingName}
+                style={[styles.modalBtn, { backgroundColor: theme.primary }]}
+              >
+                {savingName ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Text style={{ color: "#FFFFFF", fontWeight: "700" }}>Save</Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
       </Modal>
     </View>
   );
@@ -555,5 +654,19 @@ const styles = StyleSheet.create({
   infoTitle: {
     fontSize: 16,
     fontWeight: "800",
+  },
+  nameInput: {
+    height: 44,
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    fontSize: 14,
+  },
+  modalBtn: {
+    flex: 1,
+    height: 42,
+    borderRadius: 10,
+    justifyContent: "center",
+    alignItems: "center",
   },
 });
