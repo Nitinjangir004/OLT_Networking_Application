@@ -20,7 +20,7 @@ import {
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import Toast from "react-native-toast-message";
-import { OnuTable, formatShortOnuId, type OnuMetricMode } from "../components/OnuTable";
+import { OnuTable, formatShortOnuId } from "../components/OnuTable";
 import {
   extractApiError,
   fetchRxBatch,
@@ -95,10 +95,9 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
   const [recentOnus, setRecentOnus] = useState<OnuMatch[]>([]);
   const [recentModalVisible, setRecentModalVisible] = useState(false);
 
-  // Mutually exclusive RX / WAN / none toggle (default "none" for low latency) + Sort
-  const [metricMode, setMetricMode] = useState<OnuMetricMode>("none");
-  const showRx = metricMode === "rx";
-  const showWan = metricMode === "wan";
+  // Independent RX and WAN toggles (both default OFF for low latency) + Sort
+  const [showRx, setShowRx] = useState(false);
+  const [showWan, setShowWan] = useState(false);
   const [loadingRx, setLoadingRx] = useState(false);
   const [loadingWan, setLoadingWan] = useState(false);
   const [offlineFirst, setOfflineFirst] = useState(false);
@@ -297,12 +296,11 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
 
   const handleToggleRx = useCallback(
     async (enabled: boolean) => {
+      setShowRx(enabled);
       if (!enabled) {
-        setMetricMode("none");
         setSortByRx(false);
         return;
       }
-      setMetricMode("rx");
       setLoadingRx(true);
       try {
         if (isSearchMode) {
@@ -338,12 +336,10 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
 
   const handleToggleWan = useCallback(
     async (enabled: boolean) => {
+      setShowWan(enabled);
       if (!enabled) {
-        setMetricMode("none");
         return;
       }
-      setSortByRx(false);
-      setMetricMode("wan");
       setLoadingWan(true);
       try {
         if (isSearchMode) {
@@ -579,7 +575,10 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
       <ScrollView
         contentContainerStyle={styles.scrollContent}
         keyboardShouldPersistTaps="handled"
+        stickyHeaderIndices={[1]}
       >
+        {/* [0] Scrolls away: Search Input + Recent Viewed ONUs */}
+        <View style={{ gap: 10 }}>
         {/* Search Input */}
         <View style={styles.searchRow}>
           <View style={[styles.searchBox, { backgroundColor: theme.surface, borderColor: theme.border }]}>
@@ -654,7 +653,10 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
             </View>
           </View>
         )}
+        </View>
 
+        {/* [1] STICKY HEADER: Controls Bar (RX / WAN / Offline First / Sort RX) + OLT/Port Bar */}
+        <View style={{ backgroundColor: theme.bg, paddingTop: 4, paddingBottom: 6, gap: 8 }}>
         {/* Controls Bar: RX Toggle | WAN Toggle | Offline First | Sort RX (when RX ON) */}
         <View style={styles.toolsRow}>
           <View style={[styles.rxTogglePill, { backgroundColor: theme.surface, borderColor: showRx ? theme.primary : theme.border }]}>
@@ -738,9 +740,8 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
           )}
         </View>
 
-        {/* MODE A: AFTER SEARCH (Separated 200 List first, then 201 List) */}
         {isSearchMode ? (
-          <View style={{ gap: 11 }}>
+          <View style={{ gap: 8 }}>
             <View style={styles.filterHeader}>
               <Text style={[styles.sectionMicro, { color: theme.textMuted }]}>Search Results</Text>
               <TouchableOpacity onPress={() => setIsSearchMode(false)}>
@@ -749,7 +750,6 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
                 </Text>
               </TouchableOpacity>
             </View>
-
             <View style={[styles.segmentBar, { backgroundColor: theme.surface, borderColor: theme.border }]}>
               {(["all", "200", "201"] as const).map((opt) => {
                 const active = searchFilter === opt;
@@ -766,6 +766,52 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
                 );
               })}
             </View>
+          </View>
+        ) : (
+          <View style={[styles.compactControlBar, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+            <View style={[styles.inlineOltGroup, { backgroundColor: theme.surfaceAlt }]}>
+              {(["200", "201"] as const).map((oltKey) => {
+                const active = browseOlt === oltKey;
+                return (
+                  <TouchableOpacity
+                    key={oltKey}
+                    onPress={() => handleSelectBrowseOlt(oltKey)}
+                    style={[
+                      styles.inlineOltBtn,
+                      { backgroundColor: active ? theme.primary : "transparent" },
+                    ]}
+                  >
+                    <Text style={{ color: active ? "#FFFFFF" : theme.text, fontWeight: "800", fontSize: 13 }}>
+                      {oltKey}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            <TouchableOpacity
+              onPress={() => setPortPickerVisible(true)}
+              style={[styles.inlineDropdownBtn, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }]}
+            >
+              <Text style={{ color: theme.text, fontWeight: "700", fontSize: 13 }}>
+                PON-{browsePort}
+              </Text>
+              <Ionicons name="chevron-down" size={14} color={theme.textMuted} />
+            </TouchableOpacity>
+
+            <View style={[styles.inlineCountBox, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }]}>
+              <Text style={{ color: theme.text, fontWeight: "800", fontSize: 13 }}>
+                {onuCountLabel}
+              </Text>
+            </View>
+          </View>
+        )}
+        </View>
+
+        {/* [2] Scrollable List Content */}
+        {/* MODE A: AFTER SEARCH (Separated 200 List first, then 201 List) */}
+        {isSearchMode ? (
+          <View style={{ gap: 11 }}>
 
             {warnings.length > 0 && (
               <View style={[styles.warnBox, { backgroundColor: theme.warningBg, borderColor: theme.warning }]}>
@@ -807,7 +853,8 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
                     <OnuTable
                       items={group.matches}
                       theme={theme}
-                      metricMode={metricMode}
+                      showRx={showRx}
+                      showWan={showWan}
                       onPressOnu={handleOpenOnu}
                       maxVisible={maxVis}
                       onShowMore={() =>
@@ -824,46 +871,8 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
             )}
           </View>
         ) : (
-          /* MODE B: BEFORE SEARCH (Single-line compact: 200 | 201 | PON-1 | 25/30) */
+          /* MODE B: BEFORE SEARCH (List only — controls are in sticky header above) */
           <View style={{ gap: 10 }}>
-            <View style={[styles.compactControlBar, { backgroundColor: theme.surface, borderColor: theme.border }]}>
-              <View style={[styles.inlineOltGroup, { backgroundColor: theme.surfaceAlt }]}>
-                {(["200", "201"] as const).map((oltKey) => {
-                  const active = browseOlt === oltKey;
-                  return (
-                    <TouchableOpacity
-                      key={oltKey}
-                      onPress={() => handleSelectBrowseOlt(oltKey)}
-                      style={[
-                        styles.inlineOltBtn,
-                        { backgroundColor: active ? theme.primary : "transparent" },
-                      ]}
-                    >
-                      <Text style={{ color: active ? "#FFFFFF" : theme.text, fontWeight: "800", fontSize: 13 }}>
-                        {oltKey}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
-
-              <TouchableOpacity
-                onPress={() => setPortPickerVisible(true)}
-                style={[styles.inlineDropdownBtn, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }]}
-              >
-                <Text style={{ color: theme.text, fontWeight: "700", fontSize: 13 }}>
-                  PON-{browsePort}
-                </Text>
-                <Ionicons name="chevron-down" size={14} color={theme.textMuted} />
-              </TouchableOpacity>
-
-              <View style={[styles.inlineCountBox, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }]}>
-                <Text style={{ color: theme.text, fontWeight: "800", fontSize: 13 }}>
-                  {onuCountLabel}
-                </Text>
-              </View>
-            </View>
-
             {loadingPort ? (
               <View style={styles.centerState}>
                 <ActivityIndicator size="large" color={theme.primary} />
@@ -875,7 +884,8 @@ export const SearchScreen = forwardRef<SearchScreenHandle, Props>(function Searc
               <OnuTable
                 items={sortedPortOnus}
                 theme={theme}
-                metricMode={metricMode}
+                showRx={showRx}
+                showWan={showWan}
                 onPressOnu={handleOpenOnu}
                 emptyText={`No ONUs found on OLT ${browseOlt} PON${browsePort}.`}
               />

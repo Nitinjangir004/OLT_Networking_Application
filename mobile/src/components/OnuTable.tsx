@@ -4,12 +4,11 @@ import { Ionicons } from "@expo/vector-icons";
 import { getSignalHealth, type AppTheme } from "../theme";
 import type { OnuMatch } from "../types";
 
-export type OnuMetricMode = "none" | "rx" | "wan";
-
 interface Props {
   items: OnuMatch[];
   theme: AppTheme;
-  metricMode: OnuMetricMode;
+  showRx: boolean;
+  showWan: boolean;
   onPressOnu: (item: OnuMatch) => void;
   maxVisible?: number;
   onShowMore?: () => void;
@@ -41,17 +40,20 @@ function formatShortRx(rxText: string | undefined, rxDbm: number | null): string
 export function OnuTable({
   items,
   theme,
-  metricMode,
+  showRx,
+  showWan,
   onPressOnu,
   maxVisible,
   onShowMore,
   emptyText = "No ONUs found.",
 }: Props) {
-  const showRx = metricMode === "rx";
-  const showWan = metricMode === "wan";
-  const showMetric = showRx || showWan;
+  const bothOn = showRx && showWan;
   const visible = maxVisible && items.length > maxVisible ? items.slice(0, maxVisible) : items;
   const remaining = maxVisible ? Math.max(0, items.length - visible.length) : 0;
+
+  const idColStyle = bothOn ? styles.colIdCompact : styles.colId;
+  const statusColStyle = bothOn ? styles.colStatusCompact : styles.colStatus;
+  const cellFontSize = bothOn ? 11.5 : 13;
 
   return (
     <View style={[styles.wrapper, { backgroundColor: theme.surface, borderColor: theme.border }]}>
@@ -61,12 +63,29 @@ export function OnuTable({
           { backgroundColor: theme.surfaceAlt, borderBottomColor: theme.border },
         ]}
       >
-        <Text style={[styles.th, styles.colId, { color: theme.textMuted }]}>ID</Text>
-        <Text style={[styles.th, styles.colStatus, { color: theme.textMuted }]}>Status</Text>
+        <Text style={[styles.th, idColStyle, { color: theme.textMuted }]}>ID</Text>
+        <Text style={[styles.th, statusColStyle, { color: theme.textMuted }]}>Status</Text>
         <Text style={[styles.th, styles.colDesc, { color: theme.textMuted }]}>Description</Text>
-        {showMetric && (
-          <Text style={[styles.th, showWan ? styles.colWan : styles.colRx, { color: theme.textMuted, textAlign: "right" }]}>
-            {showWan ? "WAN" : "RX"}
+        {showRx && (
+          <Text
+            style={[
+              styles.th,
+              bothOn ? styles.colRxCompact : styles.colMetric,
+              { color: theme.textMuted, textAlign: "right" },
+            ]}
+          >
+            RX
+          </Text>
+        )}
+        {showWan && (
+          <Text
+            style={[
+              styles.th,
+              bothOn ? styles.colWanCompact : styles.colMetric,
+              { color: theme.textMuted, textAlign: "right" },
+            ]}
+          >
+            WAN
           </Text>
         )}
       </View>
@@ -83,6 +102,13 @@ export function OnuTable({
           const health = getSignalHealth(item.rx_dbm, theme);
           const isLast = idx === visible.length - 1 && remaining === 0;
 
+          const ws = (item.wan_status || "").trim();
+          const low = ws.toLowerCase();
+          const isConn = low === "connected";
+          const isDisc = low.includes("disconnect") || low === "none";
+          const wanLabel = isConn ? "Conn." : low.includes("disconnect") ? "Disc." : ws || "—";
+          const wanColor = isConn ? theme.success : isDisc ? theme.danger : theme.textMuted;
+
           return (
             <TouchableOpacity
               key={`${item.olt_short}-${item.onu_id}-${idx}`}
@@ -93,17 +119,45 @@ export function OnuTable({
                 !isLast && { borderBottomWidth: 1, borderBottomColor: theme.border },
               ]}
             >
-              <Text style={[styles.cell, styles.colId, { color: theme.text, fontWeight: "600" }]}>
+              <Text style={[styles.cell, idColStyle, { color: theme.text, fontWeight: "600", fontSize: cellFontSize }]}>
                 {formatShortOnuId(item.onu_id, item.short_id)}
               </Text>
-              <Text style={[styles.cell, styles.colStatus, { color: statusColor, fontWeight: "700" }]}>
+              <Text style={[styles.cell, statusColStyle, { color: statusColor, fontWeight: "700", fontSize: cellFontSize }]}>
                 {item.status || "?"}
               </Text>
-              <Text style={[styles.cell, styles.colDesc, { color: theme.text, fontWeight: "800" }]}>
+              <Text style={[styles.cell, styles.colDesc, { color: theme.text, fontWeight: "800", fontSize: cellFontSize }]}>
                 {item.description}
               </Text>
-              {(showMetric || deactivated) && (
-                <View style={showWan ? styles.wanCellWrap : showRx ? styles.rxCellWrap : styles.deactOnlyWrap}>
+
+              {showRx && (
+                <View style={[bothOn ? styles.colRxCompact : styles.colMetric, styles.metricCell]}>
+                  {deactivated && !showWan && (
+                    <Ionicons
+                      name="pause-circle"
+                      size={20}
+                      color={theme.warning}
+                      accessibilityLabel="Deactivated ONU"
+                    />
+                  )}
+                  <Text
+                    style={[
+                      styles.cell,
+                      {
+                        color: item.rx_dbm !== null ? health.color : theme.textMuted,
+                        fontWeight: "700",
+                        fontSize: cellFontSize,
+                        textAlign: "right",
+                      },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {formatShortRx(item.rx_optical_level, item.rx_dbm)}
+                  </Text>
+                </View>
+              )}
+
+              {showWan && (
+                <View style={[bothOn ? styles.colWanCompact : styles.colMetric, styles.metricCell]}>
                   {deactivated && (
                     <Ionicons
                       name="pause-circle"
@@ -112,39 +166,31 @@ export function OnuTable({
                       accessibilityLabel="Deactivated ONU"
                     />
                   )}
-                  {showRx && (
-                    <Text
-                      style={[
-                        styles.cell,
-                        {
-                          color: item.rx_dbm !== null ? health.color : theme.textMuted,
-                          fontWeight: "700",
-                          textAlign: "right",
-                        },
-                      ]}
-                    >
-                      {formatShortRx(item.rx_optical_level, item.rx_dbm)}
-                    </Text>
-                  )}
-                  {showWan && (() => {
-                    const ws = (item.wan_status || "").trim();
-                    const low = ws.toLowerCase();
-                    const isConn = low === "connected";
-                    const isDisc = low.includes("disconnect") || low === "none";
-                    const label = isConn ? "Conn." : low.includes("disconnect") ? "Disc." : ws || "—";
-                    const fg = isConn ? theme.success : isDisc ? theme.danger : theme.textMuted;
-                    return (
-                      <Text
-                        style={[
-                          styles.cell,
-                          { color: fg, fontWeight: "800", textAlign: "right" },
-                        ]}
-                        numberOfLines={1}
-                      >
-                        {label}
-                      </Text>
-                    );
-                  })()}
+                  <Text
+                    style={[
+                      styles.cell,
+                      {
+                        color: wanColor,
+                        fontWeight: "800",
+                        fontSize: cellFontSize,
+                        textAlign: "right",
+                      },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {wanLabel}
+                  </Text>
+                </View>
+              )}
+
+              {!showRx && !showWan && deactivated && (
+                <View style={styles.deactOnlyWrap}>
+                  <Ionicons
+                    name="pause-circle"
+                    size={20}
+                    color={theme.warning}
+                    accessibilityLabel="Deactivated ONU"
+                  />
                 </View>
               )}
             </TouchableOpacity>
@@ -178,10 +224,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 9,
     borderBottomWidth: 1,
-    gap: 6,
+    gap: 5,
   },
   th: {
-    fontSize: 11,
+    fontSize: 10.5,
     fontWeight: "800",
     textTransform: "uppercase",
     letterSpacing: 0.3,
@@ -191,46 +237,40 @@ const styles = StyleSheet.create({
     alignItems: "center",
     paddingHorizontal: 10,
     paddingVertical: 11,
-    gap: 6,
+    gap: 5,
   },
   cell: {
-    fontSize: 13,
-    lineHeight: 17,
+    lineHeight: 16,
   },
   colId: {
     width: "14%",
   },
+  colIdCompact: {
+    width: "11%",
+  },
   colStatus: {
     width: "16%",
+  },
+  colStatusCompact: {
+    width: "14%",
   },
   colDesc: {
     flex: 1,
   },
-  descCell: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-  },
-  colRx: {
+  colMetric: {
     width: "22%",
   },
-  colWan: {
-    width: "22%",
+  colRxCompact: {
+    width: "15%",
   },
-  rxCellWrap: {
-    width: "22%",
+  colWanCompact: {
+    width: "16%",
+  },
+  metricCell: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "flex-end",
-    gap: 5,
-  },
-  wanCellWrap: {
-    width: "22%",
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "flex-end",
-    gap: 5,
+    gap: 4,
   },
   deactOnlyWrap: {
     alignItems: "center",
