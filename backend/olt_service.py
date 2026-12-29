@@ -1795,7 +1795,29 @@ class OltSessionManager:
                 if not any("running-config" in h for h in headings):
                     continue
 
-                # 1) Look for the Submit button strictly BETWEEN the 'WAN Connect running-config' heading and the table
+                # 1) Look for the Submit button strictly UNDER the 'WAN Connect running-config' heading (right above the table)
+                heading_el = table.find_previous(
+                    string=re.compile(r"WAN\s+Connect\s+running-config", re.I)
+                )
+                if heading_el is not None:
+                    next_btn = heading_el.find_next(["input", "button"])
+                    for _ in range(4):
+                        if not isinstance(next_btn, Tag):
+                            break
+                        if next_btn is param_submit:
+                            break
+                        label = olt_v6.clean_text(
+                            str(next_btn.get("value", "")) if next_btn.name == "input" else next_btn.get_text(" ", strip=True)
+                        ).casefold()
+                        kind = str(next_btn.get("type", "submit")).lower() if next_btn.name == "input" else "button"
+                        if kind in {"submit", "button"} and label in {"submit", "commit", "save", "apply"}:
+                            btn_who = olt_v6.extract_whichfun_value(next_btn)
+                            if btn_who is None or btn_who != param_who:
+                                form = next_btn.find_parent("form") or table.find_parent("form")
+                                return form, next_btn
+                        next_btn = next_btn.find_next(["input", "button"])
+
+                # 2) Fallback: search immediately before the table
                 prev_btn = table.find_previous(["input", "button"])
                 for _ in range(6):
                     if not isinstance(prev_btn, Tag):
@@ -1931,14 +1953,11 @@ class OltSessionManager:
                             if matched is not None:
                                 overrides[str(sel.get("name"))] = matched
 
-                    for label, kv_keys, default_val in (
-                        ("VLAN ID", ("VLAN ID",), ""),
-                        ("MTU", ("MTU",), "1492"),
-                    ):
-                        old_val = olt_v6.get_ci(old_kv, *kv_keys) or default_val
-                        inp = olt_v6.labeled_control(param_form, label, ("input",))
-                        if old_val and isinstance(inp, Tag) and inp.get("name"):
-                            overrides[str(inp.get("name"))] = old_val
+                    # Only preserve VLAN ID if present (do NOT override MTU — leave OLT default untouched!)
+                    old_vlan_id = olt_v6.get_ci(old_kv, "VLAN ID")
+                    vlan_inp = olt_v6.labeled_control(param_form, "VLAN ID", ("input",))
+                    if old_vlan_id and isinstance(vlan_inp, Tag) and vlan_inp.get("name"):
+                        overrides[str(vlan_inp.get("name"))] = old_vlan_id
 
                     # Set new Username & Password
                     if user_input.get("name"):
@@ -1997,93 +2016,124 @@ class OltSessionManager:
                                 "New WAN entry did not appear in running-config; aborted without deleting old entry."
                             )
 
-                    # Step 5: Delete old index strictly (ONLY after verifying the new row exists!)
-                    deleted_old_idx: str | None = None
+                    # Step 5: Delete ALL old rows until ONLY the single newest entry (matching new_username, highest index) remains.
+                    # Re-fetch after EVERY delete because Syrotech renumbers remaining indexes (2 -> 1, 3 -> 2, etc.)!
+                    deleted_old_indices: list[str] = []
                     commit_soup = after_soup
                     commit_url = after_resp.url
+                    current_rows = list(after_rows)
 
-                    if len(after_rows) >= 2 and old_idx_str:
-                        old_still = next((r for r in after_rows if r["index"] == old_idx_str), None)
-                        if old_still:
-                            del_resp = None
-                            if old_still["delete_href"]:
-                                del_url = urljoin(after_resp.url, old_still["delete_href"])
-                                check_same_origin(client.origin, del_url)
-                                del_resp = olt_v6.request_page(
-                                    client.session, "GET", del_url, headers={"Referer": after_resp.url}
-                                )
-                            elif old_still["delete_js_overrides"] or (
-                                isinstance(old_still["delete_control"], Tag)
-                                and old_still["delete_control"].name == "input"
-                            ):
-                                del_ctrl = old_still["delete_control"]
-                                del_form = del_ctrl.find_parent("form") if isinstance(del_ctrl, Tag) else after_soup.find("form")
-                                if isinstance(del_form, Tag):
-                                    del_payload = olt_v6.form_payload(
-                                        del_form,
-                                        old_still["delete_js_overrides"],
-                                        del_ctrl if isinstance(del_ctrl, Tag) else None,
-                                    )
-                                    del_action = urljoin(after_resp.url, str(del_form.get("action") or after_resp.url))
-                                    check_same_origin(client.origin, del_action)
-                                    del_method = str(del_form.get("method", "post")).lower()
-                                    del_resp = (
-                                        olt_v6.request_page(
-                                            client.session, "GET", del_action, params=del_payload, headers={"Referer": after_resp.url}
-                                        )
-                                        if del_method == "get"
-                                        else olt_v6.request_page(
-                                            client.session, "POST", del_action, data=del_payload, headers={"Referer": after_resp.url}
-                                        )
-                                    )
+                    for _attempt in range(10):
+                        if len(current_rows) <= 1:
+                            break
 
-                            if del_resp is None:
-                                logger.error(
-                                    "WAN delete control unrecognized on OLT %s. Cell HTML: %s",
-                                    entry.short_name,
-                                    old_still["delete_cell_html"],
-                                )
-                                raise UpstreamOltError(
-                                    f"New WAN entry was created, but old index #{old_idx_str} could not be auto-deleted "
-                                    "(check backend.log for Delete button HTML)."
-                                )
-
-                            if _is_session_lost_html(del_resp.text):
-                                raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
-                            capture_alert(del_resp.text)
-
-                            # Refresh page and CONFIRM old row is gone!
-                            # NOTE: Syrotech renumbers Index 2 -> Index 1 after deleting Index 1 (confirmed in video 01:00)!
-                            ref_resp = olt_v6.request_page(
-                                client.session, "GET", wan_url, headers={"Referer": del_resp.url}
+                        # Always identify the single newest matching entry to KEEP (highest numeric index)
+                        matching_new = [
+                            r
+                            for r in current_rows
+                            if olt_v6.get_ci(r["kv"], "UserName", "Username").casefold()
+                            == cleaned_user.casefold()
+                            and olt_v6.get_ci(r["kv"], "Connect Mode").casefold() == "pppoe"
+                        ]
+                        if not matching_new:
+                            matching_new = [
+                                r
+                                for r in current_rows
+                                if olt_v6.get_ci(r["kv"], "UserName", "Username").casefold()
+                                == cleaned_user.casefold()
+                            ]
+                        if not matching_new:
+                            raise UpstreamOltError(
+                                "Could not verify the new PPPoE entry in running-config; stopped deleting to protect existing WAN."
                             )
-                            if _is_session_lost_html(ref_resp.text):
-                                raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
-                            commit_soup = BeautifulSoup(ref_resp.text, "html.parser")
-                            commit_url = ref_resp.url
-                            remaining_rows = parse_running_config_rows(commit_soup)
-                            old_still_by_user = bool(old_username_val) and (
-                                old_username_val.casefold() != cleaned_user.casefold()
-                            ) and any(
-                                olt_v6.get_ci(r["kv"], "UserName", "Username").casefold()
-                                == old_username_val.casefold()
-                                for r in remaining_rows
+
+                        def _idx_num(r: dict[str, Any]) -> int:
+                            return int(r["index"]) if str(r["index"]).isdigit() else -1
+
+                        keep_row = max(matching_new, key=_idx_num)
+                        to_delete = [r for r in current_rows if r["index"] != keep_row["index"]]
+                        if not to_delete:
+                            break
+
+                        # Delete the first old row (lowest index) — handles both old PPPoE rows and stray bridge rows
+                        victim = min(to_delete, key=_idx_num)
+                        victim_idx = victim["index"]
+                        prev_count = len(current_rows)
+
+                        del_resp = None
+                        if victim["delete_href"]:
+                            del_url = urljoin(commit_url, victim["delete_href"])
+                            check_same_origin(client.origin, del_url)
+                            del_resp = olt_v6.request_page(
+                                client.session, "GET", del_url, headers={"Referer": commit_url}
                             )
-                            count_did_not_drop = len(remaining_rows) >= len(after_rows)
-                            if old_still_by_user or count_did_not_drop:
-                                logger.error(
-                                    "WAN delete did not remove old row (before=%d, after=%d, old_user=%s) on OLT %s. Cell HTML: %s",
-                                    len(after_rows),
-                                    len(remaining_rows),
-                                    old_username_val,
-                                    entry.short_name,
-                                    old_still["delete_cell_html"],
+                        elif victim["delete_js_overrides"] or (
+                            isinstance(victim["delete_control"], Tag)
+                            and victim["delete_control"].name == "input"
+                        ):
+                            del_ctrl = victim["delete_control"]
+                            del_form = del_ctrl.find_parent("form") if isinstance(del_ctrl, Tag) else commit_soup.find("form")
+                            if isinstance(del_form, Tag):
+                                del_payload = olt_v6.form_payload(
+                                    del_form,
+                                    victim["delete_js_overrides"],
+                                    del_ctrl if isinstance(del_ctrl, Tag) else None,
                                 )
-                                raise UpstreamOltError(
-                                    f"Old WAN entry (#{old_idx_str}) was not removed after delete attempt. "
-                                    "Stopped before commit so no extra bridge entry is created."
+                                del_action = urljoin(commit_url, str(del_form.get("action") or commit_url))
+                                check_same_origin(client.origin, del_action)
+                                del_method = str(del_form.get("method", "post")).lower()
+                                del_resp = (
+                                    olt_v6.request_page(
+                                        client.session, "GET", del_action, params=del_payload, headers={"Referer": commit_url}
+                                    )
+                                    if del_method == "get"
+                                    else olt_v6.request_page(
+                                        client.session, "POST", del_action, data=del_payload, headers={"Referer": commit_url}
+                                    )
                                 )
-                            deleted_old_idx = old_idx_str
+
+                        if del_resp is None:
+                            logger.error(
+                                "WAN delete control unrecognized on OLT %s (index #%s). Cell HTML: %s",
+                                entry.short_name,
+                                victim_idx,
+                                victim["delete_cell_html"],
+                            )
+                            raise UpstreamOltError(
+                                f"New WAN entry was created, but old index #{victim_idx} could not be auto-deleted "
+                                "(check backend.log for Delete button HTML)."
+                            )
+
+                        if _is_session_lost_html(del_resp.text):
+                            raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
+                        capture_alert(del_resp.text)
+
+                        ref_resp = olt_v6.request_page(
+                            client.session, "GET", wan_url, headers={"Referer": del_resp.url}
+                        )
+                        if _is_session_lost_html(ref_resp.text):
+                            raise SessionExpiredError(f"Session expired on OLT {entry.short_name}.")
+                        commit_soup = BeautifulSoup(ref_resp.text, "html.parser")
+                        commit_url = ref_resp.url
+                        current_rows = parse_running_config_rows(commit_soup)
+                        if len(current_rows) >= prev_count:
+                            logger.error(
+                                "WAN delete did not drop row count (before=%d, after=%d, victim=#%s) on OLT %s. Cell HTML: %s",
+                                prev_count,
+                                len(current_rows),
+                                victim_idx,
+                                entry.short_name,
+                                victim["delete_cell_html"],
+                            )
+                            raise UpstreamOltError(
+                                f"Old WAN entry (#{victim_idx}) was not removed after delete attempt. "
+                                "Stopped before commit so no extra entry is created."
+                            )
+                        deleted_old_indices.append(victim_idx)
+
+                    deleted_old_idx: str | None = (
+                        ",".join(deleted_old_indices) if deleted_old_indices else None
+                    )
 
                     # Step 6: Hit ONLY the 'WAN Connect running-config' Submit button (NEVER Mode=bridge param form!)
                     committed = False
