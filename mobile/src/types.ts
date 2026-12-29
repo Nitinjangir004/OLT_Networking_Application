@@ -41,7 +41,6 @@ export interface OnuMatch {
   note_count: number;
   optical_href: string | null;
   config_href: string | null;
-  detail_href?: string | null;
   reboot_href: string | null;
   deactivate_href?: string | null;
   activate_href?: string | null;
@@ -115,6 +114,16 @@ export interface WifiUpdateResponse {
   alert_text: string | null;
 }
 
+export interface WanUpdateResponse {
+  success: boolean;
+  olt_short: string;
+  username: string;
+  deleted_old_index: string | null;
+  committed: boolean;
+  message: string;
+  alert_text: string | null;
+}
+
 export interface OnuDetails {
   display_name: string;
   description: string;
@@ -138,26 +147,7 @@ export interface OnuDetails {
   activate_href?: string | null;
   delete_href?: string | null;
   config_href?: string | null;
-  detail_href?: string | null;
   warnings: string[];
-}
-
-export interface OnuNameUpdateResponse {
-  success: boolean;
-  olt_short: string;
-  description: string;
-  message: string;
-  alert_text: string | null;
-}
-
-export interface WanUpdateResponse {
-  success: boolean;
-  olt_short: string;
-  username: string;
-  deleted_old_index: string | null;
-  committed: boolean;
-  message: string;
-  alert_text: string | null;
 }
 
 export interface OnuActionResponse {

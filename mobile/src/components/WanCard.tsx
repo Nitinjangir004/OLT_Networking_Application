@@ -4,7 +4,6 @@ import {
   KeyboardAvoidingView,
   Modal,
   Platform,
-  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -15,7 +14,7 @@ import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import Toast from "react-native-toast-message";
 import { Ionicons } from "@expo/vector-icons";
-import { extractApiError, updateWanPppoe } from "../services/api";
+import { extractApiError, updateWanCredentials } from "../services/api";
 import type { AppTheme } from "../theme";
 import type { WanEntry } from "../types";
 
@@ -30,7 +29,7 @@ interface Props {
 export function WanCard({ entries, oltShort, configHref, theme, onUpdated }: Props) {
   const [editing, setEditing] = useState<WanEntry | null>(null);
   const [draftUser, setDraftUser] = useState("");
-  const [draftPass, setDraftPass] = useState("");
+  const [draftPwd, setDraftPwd] = useState("");
   const [saving, setSaving] = useState(false);
 
   async function copyValue(label: string, value: string) {
@@ -43,29 +42,29 @@ export function WanCard({ entries, oltShort, configHref, theme, onUpdated }: Pro
   function openEdit(wan: WanEntry) {
     setEditing(wan);
     setDraftUser(wan.username || "");
-    setDraftPass(wan.password || "");
+    setDraftPwd(wan.password || "");
   }
 
-  async function handleDone() {
+  async function handleSave() {
     if (!editing || !configHref) return;
-    const cleanUser = draftUser.trim();
-    if (!cleanUser || cleanUser.length > 64) {
-      Toast.show({ type: "error", text1: "Invalid PPPoE Username", text2: "Use 1–64 characters." });
+    const trimmedUser = draftUser.trim();
+    if (!trimmedUser || trimmedUser.length > 64) {
+      Toast.show({ type: "error", text1: "Invalid Username", text2: "Enter 1–64 characters." });
       return;
     }
-    if (!draftPass || draftPass.length > 64) {
-      Toast.show({ type: "error", text1: "Invalid PPPoE Password", text2: "Use 1–64 characters." });
+    if (!draftPwd || draftPwd.length > 64) {
+      Toast.show({ type: "error", text1: "Invalid Password", text2: "Enter 1–64 characters." });
       return;
     }
 
     setSaving(true);
     try {
-      const resp = await updateWanPppoe({
+      const resp = await updateWanCredentials({
         olt_short: oltShort,
         config_href: configHref,
-        old_index: editing.index || undefined,
-        username: cleanUser,
-        password: draftPass,
+        old_index: editing.index || "1",
+        username: trimmedUser,
+        password: draftPwd,
       });
       setEditing(null);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
@@ -101,7 +100,7 @@ export function WanCard({ entries, oltShort, configHref, theme, onUpdated }: Pro
               style={[styles.subCard, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }]}
             >
               <View style={styles.subHeader}>
-                <View style={styles.leftHead}>
+                <View style={styles.leftHeader}>
                   <Text style={[styles.subTitle, { color: theme.text }]}>
                     WAN #{wan.index || idx + 1}
                   </Text>
@@ -177,29 +176,23 @@ export function WanCard({ entries, oltShort, configHref, theme, onUpdated }: Pro
         })
       )}
 
-      {/* Edit WAN PPPoE Modal (one Done button runs full create -> delete old -> commit flow) */}
+      {/* Edit WAN PPPoE Modal (Route -> PPPoE -> Stage -> Delete Old -> Commit) */}
       <Modal
         visible={!!editing}
         transparent
         animationType="fade"
-        onRequestClose={() => {
-          if (!saving) setEditing(null);
-        }}
+        onRequestClose={() => setEditing(null)}
       >
         <KeyboardAvoidingView
           behavior={Platform.OS === "ios" ? "padding" : "height"}
           style={styles.modalBackdrop}
         >
-          <ScrollView
-            contentContainerStyle={{ flexGrow: 1, justifyContent: "center" }}
-            keyboardShouldPersistTaps="handled"
-          >
           <View style={[styles.modalDialog, { backgroundColor: theme.surface, borderColor: theme.border }]}>
             <Text style={[styles.modalTitle, { color: theme.text }]}>
-              Edit WAN #{editing?.index} (Route • PPPoE)
+              Edit WAN #{editing?.index || "1"} PPPoE
             </Text>
-            <Text style={{ fontSize: 12, color: theme.textMuted, lineHeight: 17 }}>
-              Tapping Done creates the new PPPoE entry, deletes the old index #{editing?.index}, and commits running-config.
+            <Text style={{ color: theme.textMuted, fontSize: 12, lineHeight: 17 }}>
+              Adds new Route/PPPoE entry, deletes old index #{editing?.index || "1"}, and submits running-config to OLT.
             </Text>
 
             <View style={{ gap: 5 }}>
@@ -207,7 +200,7 @@ export function WanCard({ entries, oltShort, configHref, theme, onUpdated }: Pro
               <TextInput
                 value={draftUser}
                 onChangeText={setDraftUser}
-                placeholder="Enter PPPoE username"
+                placeholder="Enter new PPPoE username"
                 placeholderTextColor={theme.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -222,9 +215,9 @@ export function WanCard({ entries, oltShort, configHref, theme, onUpdated }: Pro
             <View style={{ gap: 5 }}>
               <Text style={[styles.label, { color: theme.textMuted }]}>PPPoE Password</Text>
               <TextInput
-                value={draftPass}
-                onChangeText={setDraftPass}
-                placeholder="Enter PPPoE password"
+                value={draftPwd}
+                onChangeText={setDraftPwd}
+                placeholder="Enter new PPPoE password"
                 placeholderTextColor={theme.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -245,19 +238,18 @@ export function WanCard({ entries, oltShort, configHref, theme, onUpdated }: Pro
                 <Text style={{ color: theme.text, fontWeight: "700" }}>Cancel</Text>
               </TouchableOpacity>
               <TouchableOpacity
-                onPress={handleDone}
+                onPress={handleSave}
                 disabled={saving}
                 style={[styles.modalBtn, { backgroundColor: theme.primary }]}
               >
                 {saving ? (
                   <ActivityIndicator size="small" color="#FFFFFF" />
                 ) : (
-                  <Text style={{ color: "#FFFFFF", fontWeight: "700" }}>Done</Text>
+                  <Text style={{ color: "#FFFFFF", fontWeight: "700" }}>Save to OLT</Text>
                 )}
               </TouchableOpacity>
             </View>
           </View>
-          </ScrollView>
         </KeyboardAvoidingView>
       </Modal>
     </View>
@@ -287,11 +279,10 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 8,
   },
-  leftHead: {
+  leftHeader: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-    flexWrap: "wrap",
   },
   subTitle: {
     fontSize: 13,

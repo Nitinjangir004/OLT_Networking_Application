@@ -191,7 +191,6 @@ class OnuDetailsRequest(BaseModel):
     olt_short: str = Field(..., min_length=1, max_length=64)
     optical_href: str | None = Field(default=None, max_length=256)
     config_href: str | None = Field(default=None, max_length=256)
-    detail_href: str | None = Field(default=None, max_length=256)
     reboot_href: str | None = Field(default=None, max_length=256)
     deactivate_href: str | None = Field(default=None, max_length=256)
     activate_href: str | None = Field(default=None, max_length=256)
@@ -235,17 +234,10 @@ class WifiUpdateRequest(BaseModel):
     confirm: bool = False
 
 
-class OnuNameUpdateRequest(BaseModel):
-    olt_short: str = Field(..., min_length=1, max_length=64)
-    detail_href: str = Field(..., min_length=1, max_length=256)
-    name: str = Field(..., min_length=1, max_length=64)
-    confirm: bool = False
-
-
 class WanUpdateRequest(BaseModel):
     olt_short: str = Field(..., min_length=1, max_length=64)
     config_href: str = Field(..., min_length=1, max_length=256)
-    old_index: str | None = Field(default=None, max_length=16)
+    old_index: str = Field(default="1", max_length=16)
     username: str = Field(..., min_length=1, max_length=64)
     password: str = Field(..., min_length=1, max_length=64)
     confirm: bool = False
@@ -426,7 +418,6 @@ def onu_details(
             payload.olt_short,
             optical_href=payload.optical_href,
             config_href=payload.config_href,
-            detail_href=payload.detail_href,
             reboot_href=payload.reboot_href,
             deactivate_href=payload.deactivate_href,
             activate_href=payload.activate_href,
@@ -541,6 +532,49 @@ def reboot_onu(
     )
 
 
+@app.post("/api/onus/wan/update")
+def update_onu_wan(
+    payload: WanUpdateRequest,
+    request: Request,
+    user: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    ip = _client_ip(request)
+    if payload.confirm is not True:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit confirmation (confirm=true) is required to update WAN PPPoE credentials.",
+        )
+    try:
+        result = olt_manager.update_wan_pppoe(
+            payload.olt_short,
+            config_href=payload.config_href,
+            old_index=payload.old_index,
+            new_username=payload.username,
+            new_password=payload.password,
+        )
+        # Never log PPPoE password!
+        logger.info(
+            "AUDIT WAN_UPDATE user='%s' ip=%s olt=%s old_index=%s username='%s' deleted_old=%s alert='%s'",
+            user,
+            ip,
+            payload.olt_short,
+            payload.old_index,
+            payload.username.strip(),
+            result.get("deleted_old_index"),
+            result.get("alert_text") or "",
+        )
+        return result
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ConnectionError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except UpstreamOltError as exc:
+        logger.error("Upstream WAN update error on olt=%s: %s", payload.olt_short, exc)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
 @app.post("/api/onus/wifi/update")
 def update_onu_wifi(
     payload: WifiUpdateRequest,
@@ -581,88 +615,6 @@ def update_onu_wifi(
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except UpstreamOltError as exc:
         logger.error("Upstream Wi-Fi update error on olt=%s: %s", payload.olt_short, exc)
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
-
-
-@app.post("/api/onus/name/update")
-def update_onu_name(
-    payload: OnuNameUpdateRequest,
-    request: Request,
-    user: str = Depends(get_current_user),
-) -> dict[str, Any]:
-    ip = _client_ip(request)
-    if payload.confirm is not True:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Explicit confirmation (confirm=true) is required to edit ONU name.",
-        )
-    try:
-        result = olt_manager.update_onu_name(
-            payload.olt_short,
-            detail_href=payload.detail_href,
-            new_name=payload.name,
-        )
-        logger.info(
-            "AUDIT ONU_NAME_UPDATE user='%s' ip=%s olt=%s target=%s name='%s' alert='%s'",
-            user,
-            ip,
-            payload.olt_short,
-            payload.detail_href,
-            result.get("description"),
-            result.get("alert_text") or "",
-        )
-        return result
-    except KeyError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except ConnectionError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
-    except UpstreamOltError as exc:
-        logger.error("Upstream ONU name update error on olt=%s: %s", payload.olt_short, exc)
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
-
-
-@app.post("/api/onus/wan/update")
-def update_onu_wan(
-    payload: WanUpdateRequest,
-    request: Request,
-    user: str = Depends(get_current_user),
-) -> dict[str, Any]:
-    ip = _client_ip(request)
-    if payload.confirm is not True:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Explicit confirmation (confirm=true) is required to edit WAN settings.",
-        )
-    try:
-        result = olt_manager.update_wan_pppoe(
-            payload.olt_short,
-            config_href=payload.config_href,
-            old_index=payload.old_index,
-            new_username=payload.username,
-            new_password=payload.password,
-        )
-        # Never log PPPoE password!
-        logger.info(
-            "AUDIT WAN_UPDATE user='%s' ip=%s olt=%s username='%s' deleted_old=%s committed=%s alert='%s'",
-            user,
-            ip,
-            payload.olt_short,
-            result.get("username"),
-            result.get("deleted_old_index"),
-            result.get("committed"),
-            result.get("alert_text") or "",
-        )
-        return result
-    except KeyError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except ConnectionError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
-    except UpstreamOltError as exc:
-        logger.error("Upstream WAN update error on olt=%s: %s", payload.olt_short, exc)
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
 
